@@ -35,14 +35,6 @@ st.markdown("""
         -ms-user-select: none !important;
         user-select: none !important;
     }
-    /* 隱藏供 JS 觸發的系統按鈕 */
-    div[data-testid="stButton"]:has(button:contains("HIDDEN_VIOLATION_SUBMIT")),
-    div[data-testid="stButton"]:has(button:contains("HIDDEN_START_EXAM")) {
-        position: fixed !important;
-        left: -9999px !important;
-        opacity: 0 !important;
-        pointer-events: none !important;
-    }
     </style>
 """, unsafe_allow_html=True)
 
@@ -469,7 +461,7 @@ def grade_and_submit(reason="正常交卷"):
     st.session_state.submit_reason = reason
     st.session_state.stage = "submitted"
 
-# ================= 階段 1：登入與規則確認（一鍵直接進全螢幕＋開考） =================
+# ================= 階段 1：登入與規則確認 =================
 if st.session_state.stage == "login":
     st.title(f"📝 {exam_title}")
     st.caption(f"班級：{class_name} ｜ 共 {len(all_questions)} 題（每題 {format_num(points_per_q)} 分，滿分 {full_score} 分）｜ 限時：{time_limit_sec // 60} 分 {time_limit_sec % 60} 秒")
@@ -516,57 +508,46 @@ if st.session_state.stage == "login":
         matched_name = s_name_manual.strip()
         can_start = bool(clean_id and matched_name)
 
-    # 隱藏的 Streamlit 原生入場觸發鈕
-    start_triggered = st.button("HIDDEN_START_EXAM", key="hidden_start_btn", disabled=not can_start)
+    start_clicked = st.button(
+        "🚀 我已確認身分並了解規則，進入全螢幕開始作答",
+        use_container_width=True,
+        type="primary",
+        disabled=not can_start
+    )
 
-    # 同步全螢幕觸發按鈕：點擊當下 0 延遲進入全螢幕，並同步點擊 HIDDEN_START_EXAM
     if can_start:
         components.html("""
-        <button id="direct-fs-start" style="
-            width: 100%;
-            padding: 12px 16px;
-            font-size: 17px;
-            font-weight: 600;
-            color: #ffffff;
-            background-color: #ff4b4b;
-            border: none;
-            border-radius: 8px;
-            cursor: pointer;
-            font-family: sans-serif;
-            box-shadow: 0 2px 6px rgba(255,75,75,0.3);
-        ">🚀 我已確認身分並了解規則，進入全螢幕開始作答</button>
         <script>
-        document.getElementById('direct-fs-start').addEventListener('click', function() {
-            const btn = this;
-            btn.innerText = '⏳ 正在進入全螢幕並鎖定考卷...';
-            btn.disabled = true;
-
+        (function() {
             const parentDoc = window.parent.document;
-            const el = parentDoc.documentElement;
-            if (el.requestFullscreen) {
-                el.requestFullscreen().catch(() => {});
-            } else if (el.webkitRequestFullscreen) {
-                el.webkitRequestFullscreen();
+            function attachFullscreenHook() {
+                const buttons = parentDoc.querySelectorAll('button');
+                buttons.forEach(btn => {
+                    const txt = (btn.textContent || btn.innerText || '').trim();
+                    if (txt.includes('進入全螢幕開始作答') && !btn.__fsHooked) {
+                        btn.__fsHooked = true;
+                        btn.addEventListener('click', function() {
+                            const el = parentDoc.documentElement;
+                            if (el.requestFullscreen) {
+                                el.requestFullscreen().catch(() => {});
+                            } else if (el.webkitRequestFullscreen) {
+                                el.webkitRequestFullscreen();
+                            }
+                        }, true);
+                    }
+                });
             }
-
-            // 同步點擊隱藏的 Streamlit 驗證鈕進入考場
-            const buttons = parentDoc.querySelectorAll('button');
-            buttons.forEach(b => {
-                if (b.innerText.includes('HIDDEN_START_EXAM')) {
-                    b.click();
-                }
-            });
-        });
+            attachFullscreenHook();
+            setTimeout(attachFullscreenHook, 300);
+            setTimeout(attachFullscreenHook, 800);
+        })();
         </script>
-        """, height=56)
-    else:
-        st.button("🚀 我已確認身分並了解規則，進入全螢幕開始作答", use_container_width=True, type="primary", disabled=True)
+        """, height=0)
 
-    if start_triggered and can_start:
+    if start_clicked and can_start:
         with st.spinner("正在核對入場資格並鎖定考卷..."):
             locked_ok, lock_msg = lock_student_seat(class_name, exam_title, clean_id, matched_name)
         if not locked_ok:
-            # 若重複登入被擋下，自動退出全螢幕以免卡住錯誤提示畫面
             components.html("""
             <script>
                 if (window.parent.document.fullscreenElement && window.parent.document.exitFullscreen) {
@@ -601,7 +582,7 @@ elif st.session_state.stage == "exam":
     st.subheader(f"✍️ {exam_title}")
     st.info(f"考生：**{st.session_state.student_id} {st.session_state.student_name}** ｜ 每題 **{format_num(points_per_q)} 分**（滿分 {full_score} 分）")
 
-    if st.button("HIDDEN_VIOLATION_SUBMIT", key="hidden_violation_btn"):
+    if st.button("VIOLATION_AUTO_SUBMIT", key="hidden_violation_btn"):
         grade_and_submit(reason="⚠️ 切屏或退出全螢幕違規強制交卷")
         st.rerun()
 
@@ -617,6 +598,20 @@ elif st.session_state.stage == "exam":
     const parentDoc = window.parent.document;
     const parentWin = window.parent;
     const GRACE_MS = {grace_ms};
+    const EXAM_LOADED_AT = Date.now();
+    // 剛進入全螢幕前 4 秒為手機系統「如要退出全螢幕...」提示條動畫緩衝期，避免誤判焦點遺失
+    const WARMUP_MS = 4000;
+
+    // 將 VIOLATION_AUTO_SUBMIT 按鈕移出畫面可視區（維持可被 JS 點擊）
+    parentDoc.querySelectorAll('button').forEach(b => {{
+        const txt = (b.textContent || b.innerText || '').trim();
+        if (txt.includes('VIOLATION_AUTO_SUBMIT')) {{
+            const wrap = b.closest('div[data-testid="stButton"]') || b;
+            wrap.style.position = 'fixed';
+            wrap.style.left = '-9999px';
+            wrap.style.opacity = '0';
+        }}
+    }});
 
     // 1. 禁止瀏覽器內建翻譯
     parentDoc.documentElement.setAttribute('translate', 'no');
@@ -683,6 +678,10 @@ elif st.session_state.stage == "exam":
     let leftAt = null;
     let violated = false;
 
+    function isWarmingUp() {{
+        return (Date.now() - EXAM_LOADED_AT) < WARMUP_MS;
+    }}
+
     function fireViolationSubmit() {{
         if (violated) return;
         violated = true;
@@ -695,19 +694,23 @@ elif st.session_state.stage == "exam":
         const buttons = parentDoc.querySelectorAll('button');
         let clicked = false;
         buttons.forEach(b => {{
-            if (b.innerText.includes('HIDDEN_VIOLATION_SUBMIT')) {{
+            const txt = (b.textContent || b.innerText || '').trim();
+            if (txt.includes('VIOLATION_AUTO_SUBMIT')) {{
                 b.click();
                 clicked = true;
             }}
         }});
         if (!clicked) {{
             buttons.forEach(b => {{
-                if (b.innerText.includes('確認交卷')) b.click();
+                const txt = (b.textContent || b.innerText || '').trim();
+                if (txt.includes('確認交卷')) b.click();
             }});
         }}
     }}
 
-    function markLeft() {{
+    function markLeft(force) {{
+        // 緩衝期內忽略系統全螢幕提示條造成的短暫 blur / hasFocus 變化（但真正隱藏分頁仍照抓）
+        if (!force && isWarmingUp()) return;
         if (!leftAt) {{
             leftAt = Date.now();
         }}
@@ -725,9 +728,14 @@ elif st.session_state.stage == "exam":
     }}
 
     setInterval(function() {{
-        if (parentDoc.hidden || !parentDoc.hasFocus()) {{
-            markLeft();
+        if (parentDoc.hidden) {{
+            markLeft(true);
+        }} else if (!parentDoc.hasFocus() && !isWarmingUp()) {{
+            markLeft(false);
+        }} else if (parentDoc.hasFocus() && leftAt) {{
+            checkReturn();
         }}
+
         if (leftAt && (Date.now() - leftAt >= GRACE_MS)) {{
             fireViolationSubmit();
         }}
@@ -735,14 +743,14 @@ elif st.session_state.stage == "exam":
 
     parentDoc.addEventListener('visibilitychange', function() {{
         if (parentDoc.hidden) {{
-            markLeft();
+            markLeft(true);
         }} else {{
             checkReturn();
         }}
     }});
 
-    parentWin.addEventListener('blur', markLeft);
-    parentWin.addEventListener('pagehide', markLeft);
+    parentWin.addEventListener('blur', function() {{ markLeft(false); }});
+    parentWin.addEventListener('pagehide', function() {{ markLeft(true); }});
     parentWin.addEventListener('focus', checkReturn);
     parentWin.addEventListener('pageshow', checkReturn);
 
@@ -751,8 +759,8 @@ elif st.session_state.stage == "exam":
             wasFullscreen = true;
             document.getElementById('fs-btn').style.display = 'none';
             checkReturn();
-        }} else if (wasFullscreen) {{
-            markLeft();
+        }} else if (wasFullscreen && !isWarmingUp()) {{
+            markLeft(true);
         }}
     }});
 
@@ -766,7 +774,8 @@ elif st.session_state.stage == "exam":
             cdEl.innerText = "0 (正在自動交卷...)";
             const buttons = parentDoc.querySelectorAll('button');
             buttons.forEach(b => {{
-                if (b.innerText.includes('確認交卷')) b.click();
+                const txt = (b.textContent || b.innerText || '').trim();
+                if (txt.includes('確認交卷')) b.click();
             }});
         }} else {{
             cdEl.innerText = secsLeft;
