@@ -321,4 +321,237 @@ def grade_and_submit(reason="正常交卷"):
         blanks = q["blanks"]
         all_blanks_correct = True
         user_inputs_disp = []
-        expected_
+        expected_disp = []
+
+        for b_idx, valid_ans_list in enumerate(blanks):
+            u_ans = st.session_state.get(f"ans_{q['id']}_{b_idx}", "").strip().lower()
+            user_inputs_disp.append(u_ans if u_ans else "(未填)")
+            expected_disp.append("/".join(valid_ans_list))
+            if u_ans not in valid_ans_list:
+                all_blanks_correct = False
+
+        if all_blanks_correct:
+            correct_count += 1
+        else:
+            teacher_wrong_list.append(
+                f"Q{q['id']}:{' ; '.join(user_inputs_disp)}→{' ; '.join(expected_disp)}"
+            )
+            student_wrong_nums.append(f"第 {idx} 題")
+
+    # 依「答對題數 × 每題配分」計算總分
+    score = format_num(correct_count * points_per_q)
+    teacher_wrong_str = " | ".join(teacher_wrong_list) if teacher_wrong_list else "全對"
+    student_wrong_str = "、".join(student_wrong_nums) if student_wrong_nums else "無（全對）"
+    
+    tw_tz = timezone(timedelta(hours=8))
+    now_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+
+    row_to_save = [
+        now_str,
+        class_name,
+        exam_title,
+        st.session_state.student_id,
+        st.session_state.student_name,
+        score,
+        reason,
+        teacher_wrong_str
+    ]
+
+    try:
+        save_result_to_sheet(row_to_save)
+    except Exception as e:
+        st.error(f"成績寫入失敗，請立刻舉手向老師反映並保留此畫面截圖：{e}")
+
+    st.session_state.final_score = score
+    st.session_state.student_wrong_ids = student_wrong_str
+    st.session_state.submit_reason = reason
+    st.session_state.stage = "submitted"
+
+# ================= 階段 1：登入與規則確認 =================
+if st.session_state.stage == "login":
+    st.title(f"📝 {exam_title}")
+    st.caption(f"班級：{class_name} ｜ 共 {len(all_questions)} 題（每題 {format_num(points_per_q)} 分，滿分 {full_score} 分）｜ 限時：{time_limit_sec // 60} 分 {time_limit_sec % 60} 秒")
+
+    if exam_status != "開放中":
+        st.warning("🔒 目前測驗尚未開放（或已結束），請聽從老師指示再重新整理頁面。")
+        if st.button("🔄 重新整理狀態"):
+            st.rerun()
+        st.divider()
+        if st.button("🔧 老師監測入口"):
+            st.query_params["admin"] = "1"
+            st.rerun()
+        st.stop()
+
+    st.error(
+        "🚨 **防作弊考場規則（請務必遵守）：**\n"
+        "1. 考前請先開啟手機 **「勿擾模式」**，避免通訊軟體通知彈出。\n"
+        "2. 按下開始測驗後，**嚴禁切換分頁、跳出瀏覽器、下拉通知欄或使用分割畫面**。\n"
+        f"3. 系統偵測離開考試畫面超過 **{grace_sec} 秒**，將直接判定違規並**強制自動交卷鎖定**！"
+    )
+
+    with st.form("login_form"):
+        s_id = st.text_input("學號（請輸入完整學號）", placeholder="例如：U11301001")
+        s_name = st.text_input("中文姓名", placeholder="例如：王小明")
+        submitted = st.form_submit_button("🚀 我已開啟勿擾模式，開始作答", use_container_width=True, type="primary")
+
+        if submitted:
+            if not s_id.strip() or not s_name.strip():
+                st.warning("⚠️ 請確實填寫學號與姓名！")
+            else:
+                client = get_gsheet_client()
+                ws_res = client.open(SHEET_NAME).worksheet("成績紀錄")
+                existing = ws_res.get_all_records()
+                already_taken = any(
+                    str(r.get("學號", "")).strip().upper() == s_id.strip().upper()
+                    and str(r.get("測驗名稱", "")).strip() == exam_title
+                    for r in existing
+                )
+                if already_taken:
+                    st.error("❌ 系統紀錄顯示此學號已完成本次測驗，不可重複作答！若有疑問請舉手向老師反映。")
+                else:
+                    qs = list(all_questions)
+                    random.shuffle(qs)
+                    st.session_state.student_id = s_id.strip().upper()
+                    st.session_state.student_name = s_name.strip()
+                    st.session_state.shuffled_questions = qs
+                    st.session_state.start_timestamp = time.time()
+                    st.session_state.stage = "exam"
+                    st.rerun()
+
+    st.divider()
+    if st.button("🔧 老師監測入口"):
+        st.query_params["admin"] = "1"
+        st.rerun()
+
+# ================= 階段 2：防切屏作答畫面 =================
+elif st.session_state.stage == "exam":
+    if st.query_params.get("cheated") == "1":
+        st.query_params.clear()
+        grade_and_submit(reason="⚠️ 切屏違規強制交卷")
+        st.rerun()
+
+    elapsed = time.time() - st.session_state.start_timestamp
+    remaining = max(0, int(time_limit_sec - elapsed))
+    if remaining <= 0:
+        grade_and_submit(reason="⏰ 時間到自動交卷")
+        st.rerun()
+
+    st.subheader(f"✍️ {exam_title}")
+    st.info(f"考生：**{st.session_state.student_id} {st.session_state.student_name}** ｜ 每題 **{format_num(points_per_q)} 分**（滿分 {full_score} 分）")
+
+    grace_ms = int(grace_sec * 1000)
+    anti_cheat_js = f"""
+    <div id="timer-box" style="background:#fff3cd; border:1px solid #ffeeba; padding:10px; border-radius:8px; text-align:center; font-family:sans-serif; font-weight:bold; color:#856404; font-size:16px;">
+        ⏳ 剩餘作答時間：<span id="countdown">{remaining}</span> 秒
+    </div>
+    <script>
+    (function() {{
+        const parentDoc = window.parent.document;
+        const parentWin = window.parent;
+
+        function disableAutocomplete() {{
+            const inputs = parentDoc.querySelectorAll('input[type="text"]');
+            inputs.forEach(inp => {{
+                inp.setAttribute('autocomplete', 'off');
+                inp.setAttribute('autocorrect', 'off');
+                inp.setAttribute('autocapitalize', 'none');
+                inp.setAttribute('spellcheck', 'false');
+            }});
+        }}
+        disableAutocomplete();
+        setInterval(disableAutocomplete, 1000);
+
+        let leaveTimer = null;
+        function triggerViolation() {{
+            const url = new URL(parentWin.location.href);
+            url.searchParams.set('cheated', '1');
+            parentWin.location.href = url.toString();
+        }}
+
+        function handleLeave() {{
+            if (!leaveTimer) {{
+                leaveTimer = setTimeout(triggerViolation, {grace_ms});
+            }}
+        }}
+
+        function handleReturn() {{
+            if (leaveTimer) {{
+                clearTimeout(leaveTimer);
+                leaveTimer = null;
+            }}
+        }}
+
+        parentDoc.addEventListener('visibilitychange', function() {{
+            if (parentDoc.hidden) {{
+                handleLeave();
+            }} else {{
+                handleReturn();
+            }}
+        }});
+
+        parentWin.addEventListener('blur', handleLeave);
+        parentWin.addEventListener('focus', handleReturn);
+
+        let timeLeft = {remaining};
+        const cdEl = document.getElementById('countdown');
+        const timerInterval = setInterval(function() {{
+            timeLeft -= 1;
+            if (timeLeft <= 0) {{
+                clearInterval(timerInterval);
+                cdEl.innerText = "0 (正在自動交卷...)";
+                const buttons = parentDoc.querySelectorAll('button');
+                buttons.forEach(b => {{
+                    if (b.innerText.includes('確認交卷')) b.click();
+                }});
+            }} else {{
+                cdEl.innerText = timeLeft;
+                if (timeLeft <= 30) {{
+                    document.getElementById('timer-box').style.background = '#f8d7da';
+                    document.getElementById('timer-box').style.color = '#721c24';
+                }}
+            }}
+        }}, 1000);
+    }})();
+    </script>
+    """
+    components.html(anti_cheat_js, height=60)
+
+    # 題目作答區：自動偵測單格或雙格（多格）顯示對應輸入框
+    for idx, q in enumerate(st.session_state.shuffled_questions, 1):
+        st.markdown(f"**{idx}. {q['sentence']}**")
+        num_blanks = len(q["blanks"])
+        if num_blanks == 1:
+            st.text_input(
+                label=f"第 {idx} 題答案",
+                key=f"ans_{q['id']}_0",
+                placeholder="請輸入完整英文單字...",
+                label_visibility="collapsed"
+            )
+        else:
+            cols = st.columns(num_blanks)
+            for b_idx in range(num_blanks):
+                with cols[b_idx]:
+                    st.text_input(
+                        label=f"第 {idx} 題第 {b_idx + 1} 格",
+                        key=f"ans_{q['id']}_{b_idx}",
+                        placeholder=f"第 {b_idx + 1} 格單字..."
+                    )
+        st.divider()
+
+    if st.button("✅ 確認交卷（送出後無法修改）", type="primary", use_container_width=True):
+        grade_and_submit(reason="正常交卷")
+        st.rerun()
+
+# ================= 階段 3：交卷鎖定與成績顯示（不揭露正解） =================
+elif st.session_state.stage == "submitted":
+    if "違規" in st.session_state.submit_reason:
+        st.error(f"🚨 **{st.session_state.submit_reason}**！系統偵測到您於作答期間離開測驗畫面，已強制鎖定並送出成績。")
+    else:
+        st.success(f"🎉 **{st.session_state.submit_reason}**！成績已自動登錄至老師成績表。")
+
+    st.metric(
+        label=f"考生：{st.session_state.student_id} {st.session_state.student_name}（滿分 {full_score} 分）",
+        value=f"{st.session_state.final_score} 分"
+    )
+    st.write(f"**答錯題號（畫面題序）：** {st.session_state.student_wrong_ids}")
+    st.caption("為維護考場公平，交卷後不顯示正確單字拼法。請將手機平放桌面，等待全班測驗結束。")
