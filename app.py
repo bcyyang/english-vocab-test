@@ -423,11 +423,11 @@ if st.session_state.stage == "login":
         st.query_params["admin"] = "1"
         st.rerun()
 
-# ================= 階段 2：防切屏作答畫面 =================
+# ================= 階段 2：防切屏＋防翻譯＋全螢幕作答畫面 =================
 elif st.session_state.stage == "exam":
     if st.query_params.get("cheated") == "1":
         st.query_params.clear()
-        grade_and_submit(reason="⚠️ 切屏違規強制交卷")
+        grade_and_submit(reason="⚠️ 切屏或退出全螢幕違規強制交卷")
         st.rerun()
 
     elapsed = time.time() - st.session_state.start_timestamp
@@ -443,82 +443,119 @@ elif st.session_state.stage == "exam":
     anti_cheat_js = f"""
     <div id="timer-box" style="background:#fff3cd; border:1px solid #ffeeba; padding:10px; border-radius:8px; text-align:center; font-family:sans-serif; font-weight:bold; color:#856404; font-size:16px;">
         ⏳ 剩餘作答時間：<span id="countdown">{remaining}</span> 秒
+        <button id="fs-btn" onclick="enterFullScreen()" style="margin-left:10px; padding:4px 10px; font-size:13px; border-radius:5px; border:1px solid #856404; background:#fff; color:#856404; cursor:pointer;">
+            ⛶ 鎖定全螢幕
+        </button>
     </div>
     <script>
-    (function() {{
-        const parentDoc = window.parent.document;
-        const parentWin = window.parent;
+    const parentDoc = window.parent.document;
+    const parentWin = window.parent;
 
-        function disableAutocomplete() {{
-            const inputs = parentDoc.querySelectorAll('input[type="text"]');
-            inputs.forEach(inp => {{
-                inp.setAttribute('autocomplete', 'off');
-                inp.setAttribute('autocorrect', 'off');
-                inp.setAttribute('autocapitalize', 'none');
-                inp.setAttribute('spellcheck', 'false');
-            }});
+    // 1. 禁止瀏覽器內建翻譯（鎖死右上角三個點 -> 翻譯）
+    parentDoc.documentElement.setAttribute('translate', 'no');
+    parentDoc.documentElement.classList.add('notranslate');
+    if (!parentDoc.querySelector('meta[name="google"]')) {{
+        const meta = parentDoc.createElement('meta');
+        meta.name = 'google';
+        meta.content = 'notranslate';
+        parentDoc.head.appendChild(meta);
+    }}
+
+    // 2. 嘗試自動進入全螢幕（隱藏瀏覽器網址列與右上角三個點選單）
+    let wasFullscreen = false;
+    function enterFullScreen() {{
+        const el = parentDoc.documentElement;
+        if (el.requestFullscreen) {{
+            el.requestFullscreen().then(() => {{ wasFullscreen = true; }}).catch(() => {{}});
+        }} else if (el.webkitRequestFullscreen) {{
+            el.webkitRequestFullscreen();
+            wasFullscreen = true;
         }}
-        disableAutocomplete();
-        setInterval(disableAutocomplete, 1000);
+    }}
+    enterFullScreen();
 
-        let leaveTimer = null;
-        function triggerViolation() {{
-            const url = new URL(parentWin.location.href);
-            url.searchParams.set('cheated', '1');
-            parentWin.location.href = url.toString();
-        }}
-
-        function handleLeave() {{
-            if (!leaveTimer) {{
-                leaveTimer = setTimeout(triggerViolation, {grace_ms});
-            }}
-        }}
-
-        function handleReturn() {{
-            if (leaveTimer) {{
-                clearTimeout(leaveTimer);
-                leaveTimer = null;
-            }}
-        }}
-
-        parentDoc.addEventListener('visibilitychange', function() {{
-            if (parentDoc.hidden) {{
-                handleLeave();
-            }} else {{
-                handleReturn();
-            }}
+    // 3. 關閉手機鍵盤自動拼字檢查與記憶建議
+    function disableAutocomplete() {{
+        const inputs = parentDoc.querySelectorAll('input[type="text"]');
+        inputs.forEach(inp => {{
+            inp.setAttribute('autocomplete', 'off');
+            inp.setAttribute('autocorrect', 'off');
+            inp.setAttribute('autocapitalize', 'none');
+            inp.setAttribute('spellcheck', 'false');
+            inp.setAttribute('translate', 'no');
         }});
+    }}
+    disableAutocomplete();
+    setInterval(disableAutocomplete, 1000);
 
-        parentWin.addEventListener('blur', handleLeave);
-        parentWin.addEventListener('focus', handleReturn);
+    // 4. 離開分頁、失去焦點或中途退出全螢幕超過寬限秒數即鎖卷
+    let leaveTimer = null;
+    function triggerViolation() {{
+        const url = new URL(parentWin.location.href);
+        url.searchParams.set('cheated', '1');
+        parentWin.location.href = url.toString();
+    }}
 
-        let timeLeft = {remaining};
-        const cdEl = document.getElementById('countdown');
-        const timerInterval = setInterval(function() {{
-            timeLeft -= 1;
-            if (timeLeft <= 0) {{
-                clearInterval(timerInterval);
-                cdEl.innerText = "0 (正在自動交卷...)";
-                const buttons = parentDoc.querySelectorAll('button');
-                buttons.forEach(b => {{
-                    if (b.innerText.includes('確認交卷')) b.click();
-                }});
-            }} else {{
-                cdEl.innerText = timeLeft;
-                if (timeLeft <= 30) {{
-                    document.getElementById('timer-box').style.background = '#f8d7da';
-                    document.getElementById('timer-box').style.color = '#721c24';
-                }}
+    function handleLeave() {{
+        if (!leaveTimer) {{
+            leaveTimer = setTimeout(triggerViolation, {grace_ms});
+        }}
+    }}
+
+    function handleReturn() {{
+        if (leaveTimer) {{
+            clearTimeout(leaveTimer);
+            leaveTimer = null;
+        }}
+    }}
+
+    parentDoc.addEventListener('visibilitychange', function() {{
+        if (parentDoc.hidden) {{
+            handleLeave();
+        }} else {{
+            handleReturn();
+        }}
+    }});
+
+    parentWin.addEventListener('blur', handleLeave);
+    parentWin.addEventListener('focus', handleReturn);
+
+    parentDoc.addEventListener('fullscreenchange', function() {{
+        if (parentDoc.fullscreenElement) {{
+            wasFullscreen = true;
+            handleReturn();
+        }} else if (wasFullscreen) {{
+            handleLeave();
+        }}
+    }});
+
+    // 5. 倒數計時器
+    let timeLeft = {remaining};
+    const cdEl = document.getElementById('countdown');
+    const timerInterval = setInterval(function() {{
+        timeLeft -= 1;
+        if (timeLeft <= 0) {{
+            clearInterval(timerInterval);
+            cdEl.innerText = "0 (正在自動交卷...)";
+            const buttons = parentDoc.querySelectorAll('button');
+            buttons.forEach(b => {{
+                if (b.innerText.includes('確認交卷')) b.click();
+            }});
+        }} else {{
+            cdEl.innerText = timeLeft;
+            if (timeLeft <= 30) {{
+                document.getElementById('timer-box').style.background = '#f8d7da';
+                document.getElementById('timer-box').style.color = '#721c24';
             }}
-        }}, 1000);
-    }})();
+        }}
+    }}, 1000);
     </script>
     """
-    components.html(anti_cheat_js, height=60)
+    components.html(anti_cheat_js, height=65)
 
-    # 題目作答區：自動偵測單格或雙格（多格）顯示對應輸入框
+    # 題目作答區：加上 notranslate 防止任何翻譯外掛修改題目文字
     for idx, q in enumerate(st.session_state.shuffled_questions, 1):
-        st.markdown(f"**{idx}. {q['sentence']}**")
+        st.markdown(f'<div translate="no" class="notranslate"><strong>{idx}. {q["sentence"]}</strong></div>', unsafe_allow_html=True)
         num_blanks = len(q["blanks"])
         if num_blanks == 1:
             st.text_input(
