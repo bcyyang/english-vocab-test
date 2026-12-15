@@ -298,7 +298,6 @@ def sync_all_exam_scores_to_summary(class_name, exam_title, roster_dict):
         exam_col_idx = len(headers)
         ws_sum.update_cell(1, exam_col_idx + 1, exam_title)
 
-    # 僅更新目標測驗那一欄（不覆蓋整張表，確保右方的總平均公式完好無損）
     col_letter = gspread.utils.rowcol_to_a1(1, exam_col_idx + 1).rstrip("1")
     existing_ids = {}
     for r_idx in range(1, len(all_vals)):
@@ -318,7 +317,6 @@ def sync_all_exam_scores_to_summary(class_name, exam_title, roster_dict):
     if cell_updates:
         ws_sum.batch_update(cell_updates, value_input_option="USER_ENTERED")
 
-    # 若有尚未列入該班總成績表的名單學號，補在最下方
     all_target_ids = list(roster_dict.keys()) + [sid for sid in score_map.keys() if sid not in roster_dict]
     rows_to_append = []
     for sid in all_target_ids:
@@ -419,6 +417,65 @@ def load_results_df():
     ensure_results_headers(ws_res)
     records = ws_res.get_all_records()
     return pd.DataFrame(records) if records else pd.DataFrame()
+
+@st.fragment(run_every="10s")
+def render_live_monitor_panel(exam_title, class_name, current_class_roster):
+    """老師後台即時監測數據區塊：每 10 秒由伺服器端自動抓取最新交卷與作答狀態"""
+    load_results_df.clear()
+    df_res = load_results_df()
+
+    tw_tz = timezone(timedelta(hours=8))
+    now_disp = datetime.now(tw_tz).strftime("%H:%M:%S")
+    st.caption(f"🟢 系統每 10 秒自動更新考場即時動態（最後更新時間：`{now_disp}`）")
+
+    if not df_res.empty and "測驗名稱" in df_res.columns:
+        df_res["測驗名稱_clean"] = df_res["測驗名稱"].astype(str).str.strip()
+        if "班級" in df_res.columns:
+            df_res["班級_clean"] = df_res["班級"].astype(str).str.strip()
+            df_curr = df_res[
+                (df_res["測驗名稱_clean"] == exam_title.strip()) &
+                ((df_res["班級_clean"] == class_name.strip()) | (df_res["班級_clean"] == "未指定班級"))
+            ].copy()
+        else:
+            df_curr = df_res[df_res["測驗名稱_clean"] == exam_title.strip()].copy()
+    else:
+        df_curr = pd.DataFrame()
+
+    total_entry = len(df_curr)
+    in_progress_count = len(df_curr[df_curr["作答狀態"].astype(str).str.contains("作答中")]) if total_entry > 0 else 0
+    submitted_df = df_curr[~df_curr["作答狀態"].astype(str).str.contains("作答中")] if total_entry > 0 else pd.DataFrame()
+    total_sub = len(submitted_df)
+    cheated_df = submitted_df[submitted_df["作答狀態"].astype(str).str.contains("違規")] if total_sub > 0 else pd.DataFrame()
+    cheated_count = len(cheated_df)
+    avg_score = round(pd.to_numeric(submitted_df["總分"], errors="coerce").mean(), 1) if total_sub > 0 else 0
+
+    m1, m2, m3, m4 = st.columns(4)
+    roster_total_str = f" / {len(current_class_roster)} 人" if current_class_roster else " 人"
+    m1.metric("已交卷人數", f"{total_sub}{roster_total_str}")
+    m2.metric("目前作答中", f"{in_progress_count} 人")
+    m3.metric("⚠️ 切屏違規", f"{cheated_count} 人")
+    m4.metric("已交卷平均分", f"{avg_score} 分")
+
+    if cheated_count > 0:
+        st.error(f"🚨 **即時違規警示：** 偵測到 **{cheated_count}** 位學生於作答中切換畫面並已強制鎖卷！")
+        st.dataframe(
+            cheated_df[["交卷時間", "學號", "姓名", "總分", "作答狀態"]],
+            use_container_width=True,
+            hide_index=True
+        )
+
+    st.subheader("📋 考場即時動態與交卷名單（最新狀態排在最上方）")
+    if total_entry > 0:
+        st.dataframe(
+            df_curr.iloc[::-1][["交卷時間", "學號", "姓名", "總分", "作答狀態", "錯題明細"]],
+            use_container_width=True,
+            hide_index=True
+        )
+    else:
+        st.info("目前尚無學生入場或交卷（畫面每 10 秒自動更新，不需手動重整）。")
+        if not df_res.empty:
+            with st.expander("🔍 檢視資料庫所有紀錄（排查班級或測驗名稱是否不同）", expanded=False):
+                st.dataframe(df_res.iloc[::-1].head(10), use_container_width=True, hide_index=True)
 
 # ================= 狀態初始化 =================
 if "stage" not in st.session_state:
@@ -633,55 +690,7 @@ if is_admin_mode:
 
     st.divider()
 
-    df_res = load_results_df()
-    if not df_res.empty and "測驗名稱" in df_res.columns:
-        df_res["測驗名稱_clean"] = df_res["測驗名稱"].astype(str).str.strip()
-        if "班級" in df_res.columns:
-            df_res["班級_clean"] = df_res["班級"].astype(str).str.strip()
-            df_curr = df_res[
-                (df_res["測驗名稱_clean"] == exam_title.strip()) &
-                ((df_res["班級_clean"] == class_name.strip()) | (df_res["班級_clean"] == "未指定班級"))
-            ].copy()
-        else:
-            df_curr = df_res[df_res["測驗名稱_clean"] == exam_title.strip()].copy()
-    else:
-        df_curr = pd.DataFrame()
-
-    total_entry = len(df_curr)
-    in_progress_count = len(df_curr[df_curr["作答狀態"].astype(str).str.contains("作答中")]) if total_entry > 0 else 0
-    submitted_df = df_curr[~df_curr["作答狀態"].astype(str).str.contains("作答中")] if total_entry > 0 else pd.DataFrame()
-    total_sub = len(submitted_df)
-    cheated_df = submitted_df[submitted_df["作答狀態"].astype(str).str.contains("違規")] if total_sub > 0 else pd.DataFrame()
-    cheated_count = len(cheated_df)
-    avg_score = round(pd.to_numeric(submitted_df["總分"], errors="coerce").mean(), 1) if total_sub > 0 else 0
-
-    m1, m2, m3, m4 = st.columns(4)
-    roster_total_str = f" / {len(current_class_roster)} 人" if current_class_roster else " 人"
-    m1.metric("已交卷人數", f"{total_sub}{roster_total_str}")
-    m2.metric("目前作答中", f"{in_progress_count} 人")
-    m3.metric("⚠️ 切屏違規", f"{cheated_count} 人")
-    m4.metric("已交卷平均分", f"{avg_score} 分")
-
-    if cheated_count > 0:
-        st.error(f"🚨 **即時違規警示：** 偵測到 **{cheated_count}** 位學生於作答中切換畫面並已強制鎖卷！")
-        st.dataframe(
-            cheated_df[["交卷時間", "學號", "姓名", "總分", "作答狀態"]],
-            use_container_width=True,
-            hide_index=True
-        )
-
-    st.subheader("📋 考場即時動態與交卷名單（最新狀態排在最上方）")
-    if total_entry > 0:
-        st.dataframe(
-            df_curr.iloc[::-1][["交卷時間", "學號", "姓名", "總分", "作答狀態", "錯題明細"]],
-            use_container_width=True,
-            hide_index=True
-        )
-    else:
-        st.info("目前尚無學生入場或交卷，點擊上方「🔄 刷新」即可即時查看。")
-        if not df_res.empty:
-            with st.expander("🔍 檢視資料庫所有紀錄（排查班級或測驗名稱是否不同）", expanded=False):
-                st.dataframe(df_res.iloc[::-1].head(10), use_container_width=True, hide_index=True)
+    render_live_monitor_panel(exam_title, class_name, current_class_roster)
 
     st.stop()
 
