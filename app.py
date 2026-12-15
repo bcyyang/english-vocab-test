@@ -35,8 +35,9 @@ st.markdown("""
         -ms-user-select: none !important;
         user-select: none !important;
     }
-    /* 隱藏供 JS 觸發的違規強制交卷按鈕 */
-    button[kind="secondaryFormSubmit"], div[data-testid="stButton"]:has(button:contains("HIDDEN_VIOLATION_SUBMIT")) {
+    /* 隱藏供 JS 觸發的系統按鈕 */
+    div[data-testid="stButton"]:has(button:contains("HIDDEN_VIOLATION_SUBMIT")),
+    div[data-testid="stButton"]:has(button:contains("HIDDEN_START_EXAM")) {
         position: fixed !important;
         left: -9999px !important;
         opacity: 0 !important;
@@ -69,7 +70,6 @@ def load_exam_data():
     client = get_gsheet_client()
     sh = client.open(SHEET_NAME)
     
-    # 取得所有工作表名稱，自動篩選出「題庫_」與「名單_」分頁
     all_ws_titles = [ws.title for ws in sh.worksheets()]
     bank_sheets = [t for t in all_ws_titles if "題庫" in t]
     roster_sheets = [t for t in all_ws_titles if t.startswith("名單_") or t.startswith("名單-")]
@@ -80,12 +80,10 @@ def load_exam_data():
             if t not in SYSTEM_SHEETS and t not in roster_sheets
         ]
     
-    # 讀取考場設定
     ws_cfg = sh.worksheet("考場設定")
     cfg_records = ws_cfg.get_all_records()
     cfg = {str(row["參數"]).strip(): str(row["設定值"]).strip() for row in cfg_records if row.get("參數")}
     
-    # 從所有「名單_班級名稱」分頁自動提取班級清單
     class_list = []
     class_to_sheet = {}
     for rs in roster_sheets:
@@ -94,7 +92,6 @@ def load_exam_data():
             class_list.append(c_name)
             class_to_sheet[c_name] = rs
 
-    # 讀取目前指定班級的學生名單
     current_class = cfg.get("班級名稱", class_list[0] if class_list else "未指定班級")
     current_class_roster = {}
     if current_class in class_to_sheet:
@@ -106,7 +103,6 @@ def load_exam_data():
             if s_id and s_name:
                 current_class_roster[s_id] = s_name
 
-    # 決定要讀取哪個題庫分頁
     default_bank = bank_sheets[0] if bank_sheets else "題庫_Unit 1"
     target_sheet = cfg.get("目前題庫分頁", default_bank)
     if target_sheet not in all_ws_titles and bank_sheets:
@@ -133,7 +129,6 @@ def load_exam_data():
     return cfg, questions, bank_sheets, target_sheet, current_class_roster, class_list
 
 def update_exam_settings_batch(updates_dict):
-    """批次更新考場設定；若參數列不存在則自動新增於最下方"""
     client = get_gsheet_client()
     sh = client.open(SHEET_NAME)
     ws_cfg = sh.worksheet("考場設定")
@@ -146,7 +141,6 @@ def update_exam_settings_batch(updates_dict):
             ws_cfg.append_row([param_name, str(new_value), "由老師後台自動建立"], value_input_option="USER_ENTERED")
 
 def lock_student_seat(class_name, exam_title, student_id, student_name):
-    """入場即鎖定學號：檢查是否已有作答中或已交卷紀錄；若無則立即寫入佔位紀錄"""
     client = get_gsheet_client()
     sh = client.open(SHEET_NAME)
     ws_res = sh.worksheet("成績紀錄")
@@ -179,7 +173,6 @@ def lock_student_seat(class_name, exam_title, student_id, student_name):
     return True, "OK"
 
 def save_or_update_result_to_sheet(row_data):
-    """交卷時優先覆蓋原本「作答中」的佔位列；若找不到則新增一列"""
     client = get_gsheet_client()
     sh = client.open(SHEET_NAME)
     ws_res = sh.worksheet("成績紀錄")
@@ -189,7 +182,6 @@ def save_or_update_result_to_sheet(row_data):
     target_exam = str(row_data[2]).strip()
     target_id = str(row_data[3]).strip().upper()
 
-    # 從最下方往上尋找該生「作答中」的那一列並直接覆蓋更新
     for idx in range(len(all_values) - 1, 0, -1):
         row = all_values[idx]
         if len(row) >= 7:
@@ -268,7 +260,6 @@ if is_admin_mode:
                 st.rerun()
         st.stop()
 
-    # 上方狀態與開關列
     top_c1, top_c2, top_c3 = st.columns([2, 2, 1])
     with top_c1:
         st.markdown(f"**目前測驗：** `{exam_title}`")
@@ -294,7 +285,6 @@ if is_admin_mode:
             st.query_params.clear()
             st.rerun()
 
-    # 考場單元、班級下拉選單、測驗名稱與每題配分切換器
     with st.expander("⚙️ 考場班級、單元、配分與測驗設定切換器", expanded=False):
         with st.form("exam_switcher_form"):
             sw_c1, sw_c2 = st.columns(2)
@@ -350,7 +340,6 @@ if is_admin_mode:
 
     st.divider()
 
-    # 教室大螢幕投影 QR Code 區
     with st.expander("📱 展開教室大螢幕投影 QR Code（讓學生手機掃描入場）", expanded=(exam_status == "開放中")):
         qr_col1, qr_col2 = st.columns([1, 2])
         with qr_col1:
@@ -370,12 +359,11 @@ if is_admin_mode:
                 f"- **班級：** {class_name}\n"
                 f"- **題數與配分：** 共 {len(all_questions)} 題，每題 {format_num(points_per_q)} 分（滿分 {full_score} 分）\n"
                 f"- **作答限時：** {time_limit_sec // 60} 分 {time_limit_sec % 60} 秒\n"
-                f"- **防作弊規定：** 離開考試畫面超過 **{grace_sec} 秒** 系統將直接強制交卷鎖定！"
+                f"- **防作弊規定：** 離開考試畫面或退出全螢幕超過 **{grace_sec} 秒** 系統將直接強制交卷鎖定！"
             )
 
     st.divider()
 
-    # 即時成績與違規統計儀表板
     df_res = load_results_df()
     if not df_res.empty and "測驗名稱" in df_res.columns:
         df_curr = df_res[
@@ -421,7 +409,7 @@ if is_admin_mode:
     st.stop()
 
 # =====================================================================
-# 📱 學生端：閱卷與寫入函式（依每題配分計算總分）
+# 📱 學生端：閱卷與寫入函式
 # =====================================================================
 def grade_and_submit(reason="正常交卷"):
     if st.session_state.stage == "submitted":
@@ -453,7 +441,6 @@ def grade_and_submit(reason="正常交卷"):
             )
             student_wrong_nums.append(f"第 {idx} 題")
 
-    # 依「答對題數 × 每題配分」計算總分
     score = format_num(correct_count * points_per_q)
     teacher_wrong_str = " | ".join(teacher_wrong_list) if teacher_wrong_list else "全對"
     student_wrong_str = "、".join(student_wrong_nums) if student_wrong_nums else "無（全對）"
@@ -482,7 +469,7 @@ def grade_and_submit(reason="正常交卷"):
     st.session_state.submit_reason = reason
     st.session_state.stage = "submitted"
 
-# ================= 階段 1：登入與規則確認（輸入學號自動帶出姓名＋入場即鎖定） =================
+# ================= 階段 1：登入與規則確認（一鍵直接進全螢幕＋開考） =================
 if st.session_state.stage == "login":
     st.title(f"📝 {exam_title}")
     st.caption(f"班級：{class_name} ｜ 共 {len(all_questions)} 題（每題 {format_num(points_per_q)} 分，滿分 {full_score} 分）｜ 限時：{time_limit_sec // 60} 分 {time_limit_sec % 60} 秒")
@@ -500,11 +487,10 @@ if st.session_state.stage == "login":
     st.error(
         "🚨 **考場提醒（請務必留意）：**\n"
         "1. 作答時**請勿點擊任何彈出通知**；建議先從手機螢幕上方往下滑，開啟有 **「月亮圖示」的勿擾模式**（⚠️ 切勿開啟飛機圖示的飛航模式，以免斷網無法交卷）。\n"
-        "2. 按下開始測驗後，**嚴禁切換其他 App、切換分頁、跳出瀏覽器或使用分割畫面**。\n"
-        f"3. 系統偵測離開考試畫面超過 **{grace_sec} 秒**，將直接判定違規並**強制自動交卷鎖定**！"
+        "2. 點擊下方開始按鈕後將**直接進入全螢幕作答**，**嚴禁退出全螢幕、切換其他 App、切換分頁或使用分割畫面**。\n"
+        f"3. 系統偵測離開考試畫面或退出全螢幕超過 **{grace_sec} 秒**，將直接判定違規並**強制自動交卷鎖定**！"
     )
 
-    # 即時互動輸入學號（不包在 st.form 內，輸入完按 Enter 或點空白處即自動跳出姓名）
     s_id = st.text_input(
         "學號（請輸入完整學號，輸入後系統將自動核對姓名）",
         placeholder="例如：U11301001"
@@ -526,15 +512,68 @@ if st.session_state.stage == "login":
         else:
             st.text_input("考生姓名", value="（請先於上方輸入學號）", disabled=True)
     else:
-        # 若該班級尚未建立「名單_班級名稱」分頁，保留手動輸入姓名備援模式
         s_name_manual = st.text_input("中文姓名", placeholder="例如：王小明")
         matched_name = s_name_manual.strip()
         can_start = bool(clean_id and matched_name)
 
-    if st.button("🚀 我已確認身分並了解規則，開始作答", use_container_width=True, type="primary", disabled=not can_start):
+    # 隱藏的 Streamlit 原生入場觸發鈕
+    start_triggered = st.button("HIDDEN_START_EXAM", key="hidden_start_btn", disabled=not can_start)
+
+    # 同步全螢幕觸發按鈕：點擊當下 0 延遲進入全螢幕，並同步點擊 HIDDEN_START_EXAM
+    if can_start:
+        components.html("""
+        <button id="direct-fs-start" style="
+            width: 100%;
+            padding: 12px 16px;
+            font-size: 17px;
+            font-weight: 600;
+            color: #ffffff;
+            background-color: #ff4b4b;
+            border: none;
+            border-radius: 8px;
+            cursor: pointer;
+            font-family: sans-serif;
+            box-shadow: 0 2px 6px rgba(255,75,75,0.3);
+        ">🚀 我已確認身分並了解規則，進入全螢幕開始作答</button>
+        <script>
+        document.getElementById('direct-fs-start').addEventListener('click', function() {
+            const btn = this;
+            btn.innerText = '⏳ 正在進入全螢幕並鎖定考卷...';
+            btn.disabled = true;
+
+            const parentDoc = window.parent.document;
+            const el = parentDoc.documentElement;
+            if (el.requestFullscreen) {
+                el.requestFullscreen().catch(() => {});
+            } else if (el.webkitRequestFullscreen) {
+                el.webkitRequestFullscreen();
+            }
+
+            // 同步點擊隱藏的 Streamlit 驗證鈕進入考場
+            const buttons = parentDoc.querySelectorAll('button');
+            buttons.forEach(b => {
+                if (b.innerText.includes('HIDDEN_START_EXAM')) {
+                    b.click();
+                }
+            });
+        });
+        </script>
+        """, height=56)
+    else:
+        st.button("🚀 我已確認身分並了解規則，進入全螢幕開始作答", use_container_width=True, type="primary", disabled=True)
+
+    if start_triggered and can_start:
         with st.spinner("正在核對入場資格並鎖定考卷..."):
             locked_ok, lock_msg = lock_student_seat(class_name, exam_title, clean_id, matched_name)
         if not locked_ok:
+            # 若重複登入被擋下，自動退出全螢幕以免卡住錯誤提示畫面
+            components.html("""
+            <script>
+                if (window.parent.document.fullscreenElement && window.parent.document.exitFullscreen) {
+                    window.parent.document.exitFullscreen().catch(() => {});
+                }
+            </script>
+            """, height=0)
             st.error(lock_msg)
         else:
             qs = list(all_questions)
@@ -551,7 +590,7 @@ if st.session_state.stage == "login":
         st.query_params["admin"] = "1"
         st.rerun()
 
-# ================= 階段 2：防切屏（時間戳記比對版）＋防翻譯＋防長按複製 =================
+# ================= 階段 2：全螢幕作答 ＋ 防切屏 ＋ 防翻譯 ＋ 防長按複製 =================
 elif st.session_state.stage == "exam":
     elapsed = time.time() - st.session_state.start_timestamp
     remaining = max(0, int(time_limit_sec - elapsed))
@@ -562,17 +601,16 @@ elif st.session_state.stage == "exam":
     st.subheader(f"✍️ {exam_title}")
     st.info(f"考生：**{st.session_state.student_id} {st.session_state.student_name}** ｜ 每題 **{format_num(points_per_q)} 分**（滿分 {full_score} 分）")
 
-    # 隱藏的 Streamlit 原生按鈕：供前端 JS 偵測切屏違規時直接點擊，繞過 iframe 網址沙盒限制
     if st.button("HIDDEN_VIOLATION_SUBMIT", key="hidden_violation_btn"):
-        grade_and_submit(reason="⚠️ 切屏或切換 App 違規強制交卷")
+        grade_and_submit(reason="⚠️ 切屏或退出全螢幕違規強制交卷")
         st.rerun()
 
     grace_ms = int(grace_sec * 1000)
     anti_cheat_js = f"""
     <div id="timer-box" style="background:#fff3cd; border:1px solid #ffeeba; padding:10px; border-radius:8px; text-align:center; font-family:sans-serif; font-weight:bold; color:#856404; font-size:16px;">
         ⏳ 剩餘作答時間：<span id="countdown">{remaining}</span> 秒
-        <button id="fs-btn" onclick="enterFullScreen()" style="margin-left:10px; padding:4px 10px; font-size:13px; border-radius:5px; border:1px solid #856404; background:#fff; color:#856404; cursor:pointer;">
-            ⛶ 鎖定全螢幕
+        <button id="fs-btn" onclick="ensureFullScreen()" style="display:none; margin-left:10px; padding:4px 10px; font-size:13px; border-radius:5px; border:1px solid #856404; background:#fff; color:#856404; cursor:pointer;">
+            ⛶ 恢復全螢幕
         </button>
     </div>
     <script>
@@ -607,18 +645,25 @@ elif st.session_state.stage == "exam":
         }}, {{ passive: false }});
     }}
 
-    // 3. 嘗試進入全螢幕
-    let wasFullscreen = false;
-    function enterFullScreen() {{
+    // 3. 檢查目前是否已在全螢幕；若支援全螢幕但尚未進入，才顯示「⛶ 恢復全螢幕」備用小鈕
+    let wasFullscreen = Boolean(parentDoc.fullscreenElement || parentDoc.webkitFullscreenElement);
+    function ensureFullScreen() {{
         const el = parentDoc.documentElement;
         if (el.requestFullscreen) {{
-            el.requestFullscreen().then(() => {{ wasFullscreen = true; }}).catch(() => {{}});
+            el.requestFullscreen().then(() => {{
+                wasFullscreen = true;
+                document.getElementById('fs-btn').style.display = 'none';
+            }}).catch(() => {{}});
         }} else if (el.webkitRequestFullscreen) {{
             el.webkitRequestFullscreen();
             wasFullscreen = true;
+            document.getElementById('fs-btn').style.display = 'none';
         }}
     }}
-    enterFullScreen();
+    const supportsFs = Boolean(parentDoc.documentElement.requestFullscreen || parentDoc.documentElement.webkitRequestFullscreen);
+    if (supportsFs && !wasFullscreen) {{
+        document.getElementById('fs-btn').style.display = 'inline-block';
+    }}
 
     // 4. 關閉手機鍵盤自動拼字檢查與記憶建議
     function disableAutocomplete() {{
@@ -634,7 +679,7 @@ elif st.session_state.stage == "exam":
     disableAutocomplete();
     setInterval(disableAutocomplete, 1000);
 
-    // 5. 絕對時間差偵測（專治手機切到其他 App 時 JS 計時器被系統凍結的問題）
+    // 5. 絕對時間差偵測（切屏、切換 App 或退出全螢幕超過寬限秒數即鎖卷）
     let leftAt = null;
     let violated = false;
 
@@ -645,7 +690,7 @@ elif st.session_state.stage == "exam":
         if (banner) {{
             banner.style.background = '#dc3545';
             banner.style.color = '#ffffff';
-            banner.innerText = '🚨 偵測到離開測驗畫面違規！正在強制自動交卷...';
+            banner.innerText = '🚨 偵測到離開測驗畫面或退出全螢幕違規！正在強制自動交卷...';
         }}
         const buttons = parentDoc.querySelectorAll('button');
         let clicked = false;
@@ -704,6 +749,7 @@ elif st.session_state.stage == "exam":
     parentDoc.addEventListener('fullscreenchange', function() {{
         if (parentDoc.fullscreenElement) {{
             wasFullscreen = true;
+            document.getElementById('fs-btn').style.display = 'none';
             checkReturn();
         }} else if (wasFullscreen) {{
             markLeft();
@@ -732,9 +778,8 @@ elif st.session_state.stage == "exam":
     }}, 500);
     </script>
     """
-    components.html(anti_cheat_js, height=65)
+    components.html(anti_cheat_js, height=62)
 
-    # 題目作答區：加上 notranslate 與 no-copy-zone 徹底封鎖長按選取與複製
     for idx, q in enumerate(st.session_state.shuffled_questions, 1):
         st.markdown(
             f'<div translate="no" class="notranslate no-copy-zone" style="font-size:17px; line-height:1.6; margin-bottom:6px;">'
@@ -766,6 +811,14 @@ elif st.session_state.stage == "exam":
 
 # ================= 階段 3：交卷鎖定與成績顯示（不揭露正解） =================
 elif st.session_state.stage == "submitted":
+    components.html("""
+    <script>
+        if (window.parent.document.fullscreenElement && window.parent.document.exitFullscreen) {
+            window.parent.document.exitFullscreen().catch(() => {});
+        }
+    </script>
+    """, height=0)
+
     if "違規" in st.session_state.submit_reason:
         st.error(f"🚨 **{st.session_state.submit_reason}**！系統偵測到您於作答期間離開測驗畫面，已強制鎖定並送出成績。")
     else:
