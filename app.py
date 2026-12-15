@@ -133,7 +133,6 @@ def update_exam_settings_batch(updates_dict):
             ws_cfg.update_cell(cell.row, cell.col + 1, str(new_value))
         else:
             ws_cfg.append_row([param_name, str(new_value), "由老師後台自動建立"], value_input_option="USER_ENTERED")
-    # 老師更新設定後立即清除快取，讓最新設定馬上生效
     load_exam_data.clear()
 
 def lock_student_seat(class_name, exam_title, student_id, student_name):
@@ -176,8 +175,166 @@ def lock_student_seat(class_name, exam_title, student_id, student_name):
                 continue
             raise e
 
+def get_summary_worksheet(sh):
+    """自動尋找試算表中的總成績分頁（支援「總成績表」或「期末總表」）"""
+    for title in ["總成績表", "期末總表"]:
+        try:
+            return sh.worksheet(title)
+        except Exception:
+            continue
+    return None
+
+def sync_single_score_to_summary(sh, class_name, exam_title, student_id, student_name, score):
+    """將單筆交卷成績直接寫入總成績表對應學號與測驗欄位"""
+    ws_sum = get_summary_worksheet(sh)
+    if not ws_sum:
+        return
+
+    all_vals = ws_sum.get_all_values()
+    if not all_vals:
+        ws_sum.append_row(["班級", "學號", "姓名", exam_title], value_input_option="USER_ENTERED")
+        all_vals = ws_sum.get_all_values()
+
+    headers = [str(h).strip() for h in all_vals[0]]
+    id_col_idx = headers.index("學號") if "學號" in headers else (1 if "班級" in headers else 0)
+    name_col_idx = headers.index("姓名") if "姓名" in headers else (id_col_idx + 1)
+    class_col_idx = headers.index("班級") if "班級" in headers else None
+
+    if exam_title in headers:
+        exam_col_idx = headers.index(exam_title)
+    else:
+        exam_col_idx = len(headers)
+        ws_sum.update_cell(1, exam_col_idx + 1, exam_title)
+
+    target_row_num = None
+    for r_idx in range(1, len(all_vals)):
+        row = all_vals[r_idx]
+        r_id = str(row[id_col_idx]).strip().upper() if len(row) > id_col_idx else ""
+        r_cls = str(row[class_col_idx]).strip() if (class_col_idx is not None and len(row) > class_col_idx) else class_name
+        if r_id == student_id.upper() and (class_col_idx is None or not r_cls or r_cls == class_name):
+            target_row_num = r_idx + 1
+            break
+
+    if target_row_num:
+        ws_sum.update_cell(target_row_num, exam_col_idx + 1, score)
+    else:
+        new_row = [""] * (exam_col_idx + 1)
+        if class_col_idx is not None:
+            new_row[class_col_idx] = class_name
+        if id_col_idx < len(new_row):
+            new_row[id_col_idx] = student_id.upper()
+        if name_col_idx < len(new_row):
+            new_row[name_col_idx] = student_name
+        new_row[exam_col_idx] = score
+        ws_sum.append_row(new_row, value_input_option="USER_ENTERED")
+
+def sync_all_exam_scores_to_summary(class_name, exam_title, roster_dict):
+    """老師後台手動一鍵同步整班成績至總成績表（並確保本班名單都在總成績表內）"""
+    client = get_gsheet_client()
+    sh = client.open(SHEET_NAME)
+    ws_sum = get_summary_worksheet(sh)
+    if not ws_sum:
+        ws_sum = sh.add_worksheet(title="總成績表", rows=200, cols=20)
+        ws_sum.append_row(["班級", "學號", "姓名", exam_title], value_input_option="USER_ENTERED")
+
+    ws_res = sh.worksheet("成績紀錄")
+    res_records = ws_res.get_all_records()
+
+    # 整理本班本場測驗已交卷成績
+    score_map = {}
+    name_map = dict(roster_dict)
+    for r in res_records:
+        r_cls = str(r.get("班級", class_name)).strip()
+        r_ex = str(r.get("測驗名稱", "")).strip()
+        r_id = str(r.get("學號", "")).strip().upper()
+        r_nm = str(r.get("姓名", "")).strip()
+        r_st = str(r.get("作答狀態", "")).strip()
+        if r_cls == class_name and r_ex == exam_title and r_id and "作答中" not in r_st:
+            score_map[r_id] = r.get("總分", 0)
+            if r_nm:
+                name_map[r_id] = r_nm
+
+    all_vals = ws_sum.get_all_values()
+    if not all_vals:
+        ws_sum.append_row(["班級", "學號", "姓名", exam_title], value_input_option="USER_ENTERED")
+        all_vals = ws_sum.get_all_values()
+
+    headers = [str(h).strip() for h in all_vals[0]]
+    id_col_idx = headers.index("學號") if "學號" in headers else (1 if "班級" in headers else 0)
+    name_col_idx = headers.index("姓名") if "姓名" in headers else (id_col_idx + 1)
+    class_col_idx = headers.index("班級") if "班級" in headers else None
+
+    if exam_title in headers:
+        exam_col_idx = headers.index(exam_title)
+    else:
+        exam_col_idx = len(headers)
+        headers.append(exam_title)
+
+    # 確保足夠欄數
+    max_cols = max(len(headers), exam_col_idx + 1)
+    padded_headers = headers + [""] * (max_cols - len(headers))
+
+    updated_rows = [padded_headers]
+    existing_ids_in_class = set()
+
+    for r_idx in range(1, len(all_vals)):
+        row = list(all_vals[r_idx])
+        if len(row) < max_cols:
+            row.extend([""] * (max_cols - len(row)))
+        r_id = str(row[id_col_idx]).strip().upper()
+        r_cls = str(row[class_col_idx]).strip() if class_col_idx is not None else class_name
+        if r_id and (class_col_idx is None or not r_cls or r_cls == class_name):
+            existing_ids_in_class.add(r_id)
+            if r_id in score_map:
+                row[exam_col_idx] = score_map[r_id]
+        updated_rows.append(row)
+
+    # 將尚未在總成績表內的本班學生補入
+    all_target_ids = list(roster_dict.keys()) + [sid for sid in score_map.keys() if sid not in roster_dict]
+    for sid in all_target_ids:
+        if sid not in existing_ids_in_class:
+            new_row = [""] * max_cols
+            if class_col_idx is not None:
+                new_row[class_col_idx] = class_name
+            new_row[id_col_idx] = sid
+            if name_col_idx < max_cols:
+                new_row[name_col_idx] = name_map.get(sid, "")
+            if sid in score_map:
+                new_row[exam_col_idx] = score_map[sid]
+            updated_rows.append(new_row)
+
+    ws_sum.clear()
+    ws_sum.update("A1", updated_rows, value_input_option="USER_ENTERED")
+    return len(score_map)
+
+def clear_current_exam_records(class_name, exam_title):
+    """清理本班本場測驗在「成績紀錄」中的所有紀錄（不影響其他班級或其他測驗）"""
+    client = get_gsheet_client()
+    sh = client.open(SHEET_NAME)
+    ws_res = sh.worksheet("成績紀錄")
+    all_vals = ws_res.get_all_values()
+    if len(all_vals) <= 1:
+        return 0
+
+    header = all_vals[0]
+    kept_rows = [header]
+    deleted_count = 0
+
+    for row in all_vals[1:]:
+        r_class = str(row[1]).strip() if len(row) > 1 else ""
+        r_exam = str(row[2]).strip() if len(row) > 2 else ""
+        if r_class == class_name and r_exam == exam_title:
+            deleted_count += 1
+        else:
+            kept_rows.append(row)
+
+    ws_res.clear()
+    ws_res.update("A1", kept_rows, value_input_option="USER_ENTERED")
+    load_results_df.clear()
+    return deleted_count
+
 def save_or_update_result_to_sheet(row_data):
-    """交卷寫入：遇 429 流量尖峰自動重試 3 次，保證成績不遺失"""
+    """交卷寫入「成績紀錄」並同步寫入「總成績表」：遇 429 流量尖峰自動重試 3 次"""
     for attempt in range(3):
         try:
             client = get_gsheet_client()
@@ -188,7 +345,10 @@ def save_or_update_result_to_sheet(row_data):
             target_class = str(row_data[1]).strip()
             target_exam = str(row_data[2]).strip()
             target_id = str(row_data[3]).strip().upper()
+            target_name = str(row_data[4]).strip()
+            target_score = row_data[5]
 
+            updated_existing = False
             for idx in range(len(all_values) - 1, 0, -1):
                 row = all_values[idx]
                 if len(row) >= 7:
@@ -198,9 +358,17 @@ def save_or_update_result_to_sheet(row_data):
                         "作答中" in str(row[6])):
                         row_num = idx + 1
                         ws_res.update(f"A{row_num}:H{row_num}", [row_data], value_input_option="USER_ENTERED")
-                        return
+                        updated_existing = True
+                        break
 
-            ws_res.append_row(row_data, value_input_option="USER_ENTERED")
+            if not updated_existing:
+                ws_res.append_row(row_data, value_input_option="USER_ENTERED")
+
+            # 同步寫入總成績表（不影響主交卷流程）
+            try:
+                sync_single_score_to_summary(sh, target_class, target_exam, target_id, target_name, target_score)
+            except Exception:
+                pass
             return
         except Exception as e:
             if "429" in str(e) and attempt < 2:
@@ -237,11 +405,12 @@ if "student_wrong_ids" not in st.session_state:
     st.session_state.student_wrong_ids = ""
 if "locked_exam_meta" not in st.session_state:
     st.session_state.locked_exam_meta = None
+if "student_review_records" not in st.session_state:
+    st.session_state.student_review_records = []
 
 is_admin_mode = st.query_params.get("admin") == "1" or st.session_state.admin_auth
 
-# 學生一旦進入作答或已交卷階段，直接從個人 session 讀取考場參數，完全零 API 讀取！
-if not is_admin_mode and st.session_state.stage in ("exam", "submitted") and st.session_state.locked_exam_meta:
+if not is_admin_mode and st.session_state.stage == "exam" and st.session_state.locked_exam_meta:
     meta = st.session_state.locked_exam_meta
     exam_status = "開放中"
     class_name = meta["class_name"]
@@ -265,12 +434,21 @@ else:
             st.stop()
 
     exam_status = cfg.get("測驗狀態", "已關閉")
-    class_name = cfg.get("班級名稱", class_list[0] if class_list else "未指定班級")
-    exam_title = cfg.get("測驗名稱", "線上單字測驗")
-    time_limit_sec = int(float(cfg.get("作答總秒數", 300)))
-    grace_sec = float(cfg.get("允許切屏寬限秒數", 1.5))
-    points_per_q = float(cfg.get("每題配分", 5))
-    full_score = format_num(len(all_questions) * points_per_q)
+    if st.session_state.stage == "submitted" and st.session_state.locked_exam_meta:
+        meta = st.session_state.locked_exam_meta
+        class_name = meta["class_name"]
+        exam_title = meta["exam_title"]
+        time_limit_sec = meta["time_limit_sec"]
+        grace_sec = meta["grace_sec"]
+        points_per_q = meta["points_per_q"]
+        full_score = meta["full_score"]
+    else:
+        class_name = cfg.get("班級名稱", class_list[0] if class_list else "未指定班級")
+        exam_title = cfg.get("測驗名稱", "線上單字測驗")
+        time_limit_sec = int(float(cfg.get("作答總秒數", 300)))
+        grace_sec = float(cfg.get("允許切屏寬限秒數", 1.5))
+        points_per_q = float(cfg.get("每題配分", 5))
+        full_score = format_num(len(all_questions) * points_per_q)
 
 # =====================================================================
 # 🖥️ 老師即時監測後台模式（網址加上 ?admin=1 或點選下方入口進入）
@@ -302,12 +480,12 @@ if is_admin_mode:
         st.markdown(f"**配分規則：** `{len(all_questions)} 題 × {format_num(points_per_q)} 分 = 滿分 {full_score} 分`")
     with top_c2:
         if exam_status == "開放中":
-            st.success("🟢 考場狀態：**開放中**")
-            if st.button("🔒 立即關閉測驗", use_container_width=True):
+            st.success("🟢 考場狀態：**開放中**（學生交卷後暫隱藏正解）")
+            if st.button("🔒 立即關閉測驗（並開放已交卷學生看正解）", use_container_width=True):
                 update_exam_settings_batch({"測驗狀態": "已關閉"})
                 st.rerun()
         else:
-            st.warning("🔴 考場狀態：**已關閉**")
+            st.warning("🔴 考場狀態：**已關閉**（已交卷學生可查看答題記錄與正解）")
             if st.button("🟢 立即開放測驗", type="primary", use_container_width=True):
                 update_exam_settings_batch({"測驗狀態": "開放中"})
                 st.rerun()
@@ -319,6 +497,26 @@ if is_admin_mode:
             st.session_state.admin_auth = False
             st.query_params.clear()
             st.rerun()
+
+    # 考場管理快捷工具列（同步總成績表 ＋ 清理考場）
+    tool_c1, tool_c2 = st.columns(2)
+    with tool_c1:
+        with st.expander("📤 同步成績至「總成績表」", expanded=False):
+            st.caption(f"將「**{class_name} - {exam_title}**」所有已交卷分數寫入「總成績表」對應學號欄位（自動建立測驗欄位）。")
+            if st.button("📊 立即同步本場成績至總成績表", use_container_width=True, type="primary"):
+                with st.spinner("正在同步成績至總成績表..."):
+                    synced_cnt = sync_all_exam_scores_to_summary(class_name, exam_title, current_class_roster)
+                st.success(f"✅ 已成功同步 **{synced_cnt}** 筆「{exam_title}」成績至總成績表！")
+    with tool_c2:
+        with st.expander("🧹 清理考場（重置本場作答紀錄）", expanded=False):
+            st.caption(f"僅清除「**{class_name} - {exam_title}**」在「成績紀錄」中的測試／作答紀錄，不影響其他班級或單元。")
+            confirm_clean = st.checkbox("我確認要清空本場測驗的所有作答與交卷紀錄", key="confirm_clean_chk")
+            if st.button("🗑️ 執行清理考場", use_container_width=True, disabled=not confirm_clean):
+                with st.spinner("正在清理本場考場紀錄..."):
+                    del_cnt = clear_current_exam_records(class_name, exam_title)
+                st.success(f"✅ 已清空 **{del_cnt}** 筆紀錄！所有學生可重新入場作答。")
+                time.sleep(1)
+                st.rerun()
 
     with st.expander("⚙️ 考場班級、單元、配分與測驗設定切換器", expanded=False):
         with st.form("exam_switcher_form"):
@@ -454,6 +652,7 @@ def grade_and_submit(reason="正常交卷"):
     correct_count = 0
     teacher_wrong_list = []
     student_wrong_nums = []
+    review_records = []
 
     for idx, q in enumerate(questions, 1):
         blanks = q["blanks"]
@@ -464,7 +663,7 @@ def grade_and_submit(reason="正常交卷"):
         for b_idx, valid_ans_list in enumerate(blanks):
             u_ans = st.session_state.get(f"ans_{q['id']}_{b_idx}", "").strip().lower()
             user_inputs_disp.append(u_ans if u_ans else "(未填)")
-            expected_disp.append("/".join(valid_ans_list))
+            expected_disp.append(" / ".join(valid_ans_list))
             if u_ans not in valid_ans_list:
                 all_blanks_correct = False
 
@@ -475,6 +674,14 @@ def grade_and_submit(reason="正常交卷"):
                 f"Q{q['id']}:{' ; '.join(user_inputs_disp)}→{' ; '.join(expected_disp)}"
             )
             student_wrong_nums.append(f"第 {idx} 題")
+
+        review_records.append({
+            "num": idx,
+            "sentence": q["sentence"],
+            "user_ans": " ； ".join(user_inputs_disp),
+            "correct_ans": " ； ".join(expected_disp),
+            "is_correct": all_blanks_correct
+        })
 
     score = format_num(correct_count * points_per_q)
     teacher_wrong_str = " | ".join(teacher_wrong_list) if teacher_wrong_list else "全對"
@@ -501,6 +708,7 @@ def grade_and_submit(reason="正常交卷"):
 
     st.session_state.final_score = score
     st.session_state.student_wrong_ids = student_wrong_str
+    st.session_state.student_review_records = review_records
     st.session_state.submit_reason = reason
     st.session_state.stage = "submitted"
 
@@ -610,7 +818,6 @@ if st.session_state.stage == "login":
             st.session_state.student_name = matched_name
             st.session_state.shuffled_questions = qs
             st.session_state.start_timestamp = time.time()
-            # 將考場設定鎖定在學生個人 session 中，作答全程不再讀取 Google Sheet
             st.session_state.locked_exam_meta = {
                 "class_name": class_name,
                 "exam_title": exam_title,
@@ -657,7 +864,6 @@ elif st.session_state.stage == "exam":
     const EXAM_LOADED_AT = Date.now();
     const WARMUP_MS = 4000;
 
-    // 將 VIOLATION_AUTO_SUBMIT 按鈕移出畫面可視區（維持可被 JS 點擊）
     parentDoc.querySelectorAll('button').forEach(b => {{
         const txt = (b.textContent || b.innerText || '').trim();
         if (txt.includes('VIOLATION_AUTO_SUBMIT')) {{
@@ -668,7 +874,6 @@ elif st.session_state.stage == "exam":
         }}
     }});
 
-    // 1. 禁止瀏覽器內建翻譯
     parentDoc.documentElement.setAttribute('translate', 'no');
     parentDoc.documentElement.classList.add('notranslate');
     if (!parentDoc.querySelector('meta[name="google"]')) {{
@@ -678,7 +883,6 @@ elif st.session_state.stage == "exam":
         parentDoc.head.appendChild(meta);
     }}
 
-    // 2. 全面鎖死長按彈出選單、選取文字與複製（輸入框 input 除外）
     if (!parentWin.__antiCopyInstalled) {{
         parentWin.__antiCopyInstalled = true;
         parentDoc.addEventListener('contextmenu', function(e) {{
@@ -695,7 +899,6 @@ elif st.session_state.stage == "exam":
         }}, {{ passive: false }});
     }}
 
-    // 3. 檢查目前是否已在全螢幕；若支援全螢幕但尚未進入，才顯示「⛶ 恢復全螢幕」備用小鈕
     let wasFullscreen = Boolean(parentDoc.fullscreenElement || parentDoc.webkitFullscreenElement);
     function ensureFullScreen() {{
         const el = parentDoc.documentElement;
@@ -715,7 +918,6 @@ elif st.session_state.stage == "exam":
         document.getElementById('fs-btn').style.display = 'inline-block';
     }}
 
-    // 4. 關閉手機鍵盤自動拼字檢查與記憶建議
     function disableAutocomplete() {{
         const inputs = parentDoc.querySelectorAll('input[type="text"]');
         inputs.forEach(inp => {{
@@ -729,7 +931,6 @@ elif st.session_state.stage == "exam":
     disableAutocomplete();
     setInterval(disableAutocomplete, 1000);
 
-    // 5. 絕對時間差偵測（切屏、切換 App 或退出全螢幕超過寬限秒數即鎖卷）
     let leftAt = null;
     let violated = false;
 
@@ -818,7 +1019,6 @@ elif st.session_state.stage == "exam":
         }}
     }});
 
-    // 6. 倒數計時器
     const endTime = Date.now() + ({remaining} * 1000);
     const cdEl = document.getElementById('countdown');
     const timerInterval = setInterval(function() {{
@@ -872,7 +1072,7 @@ elif st.session_state.stage == "exam":
         grade_and_submit(reason="正常交卷")
         st.rerun()
 
-# ================= 階段 3：交卷鎖定與成績顯示（不揭露正解） =================
+# ================= 階段 3：交卷鎖定與成績顯示（老師關閉測驗後自動解鎖答題記錄與正解） =================
 elif st.session_state.stage == "submitted":
     components.html("""
     <script>
@@ -892,4 +1092,46 @@ elif st.session_state.stage == "submitted":
         value=f"{st.session_state.final_score} 分"
     )
     st.write(f"**答錯題號（畫面題序）：** {st.session_state.student_wrong_ids}")
-    st.caption("為維護考場公平，交卷後不顯示正確單字拼法。請將手機平放桌面，等待全班測驗結束。")
+
+    st.divider()
+
+    if exam_status == "開放中":
+        st.info("🔒 **考試尚在進行中：** 為維護考場公平，目前暫不顯示題目與正確答案。待老師宣布結束並**關閉測驗**後，畫面將自動顯示您的完整答題記錄與正解。")
+        if st.button("🔄 檢查老師是否已關閉測驗（查看正解）", use_container_width=True):
+            load_exam_data.clear()
+            st.rerun()
+
+        components.html("""
+        <script>
+        setTimeout(function() {
+            const buttons = window.parent.document.querySelectorAll('button');
+            buttons.forEach(b => {
+                const txt = (b.textContent || b.innerText || '').trim();
+                if (txt.includes('檢查老師是否已關閉測驗')) {
+                    b.click();
+                }
+            });
+        }, 15000);
+        </script>
+        """, height=0)
+    else:
+        st.subheader("📖 個人答題記錄與正確答案對照表")
+        st.caption("老師已結束本次測驗，以下為您剛才的作答內容與標準答案：")
+        records = st.session_state.get("student_review_records", [])
+        if records:
+            for rec in records:
+                if rec["is_correct"]:
+                    st.markdown(
+                        f"✅ **第 {rec['num']} 題：** {rec['sentence']}<br/>"
+                        f"<span style='color:#155724; margin-left:1.5em;'>你的作答：<b>{rec['user_ans']}</b>（正確）</span>",
+                        unsafe_allow_html=True
+                    )
+                else:
+                    st.markdown(
+                        f"❌ **第 {rec['num']} 題：** {rec['sentence']}<br/>"
+                        f"<span style='color:#721c24; margin-left:1.5em;'>你的作答：<s>{rec['user_ans']}</s> ｜ 正確答案：<b style='color:#0c5460;'>{rec['correct_ans']}</b></span>",
+                        unsafe_allow_html=True
+                    )
+                st.divider()
+        else:
+            st.caption("（無詳細作答紀錄可顯示）")
