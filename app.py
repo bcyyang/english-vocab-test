@@ -67,12 +67,10 @@ def ensure_results_headers(ws_res):
         return
     first_row = [str(c).strip() for c in all_vals[0]]
     if "班級" not in first_row and "測驗名稱" in first_row:
-        # 舊版 7 欄格式：自動在 B 欄插入「班級」並補齊標題
         ws_res.insert_cols([["班級"] + ["未指定班級"] * (len(all_vals) - 1)], col=2)
     elif first_row[:8] != EXPECTED_RES_HEADERS:
         ws_res.update("A1:H1", [EXPECTED_RES_HEADERS], value_input_option="USER_ENTERED")
 
-# 快取 15 秒：全班 60 人同時登入與打字也只會共用同一份快取，徹底避免 Google Sheets API 429 超限
 @st.cache_data(ttl=15, show_spinner=False)
 def load_exam_data():
     client = get_gsheet_client()
@@ -85,7 +83,7 @@ def load_exam_data():
     if not bank_sheets:
         bank_sheets = [
             t for t in all_ws_titles
-            if t not in SYSTEM_SHEETS and t not in roster_sheets
+            if t not in SYSTEM_SHEETS and t not in roster_sheets and not t.startswith("總成績")
         ]
     
     ws_cfg = sh.worksheet("考場設定")
@@ -191,24 +189,42 @@ def lock_student_seat(class_name, exam_title, student_id, student_name):
                 continue
             raise e
 
-def get_summary_worksheet(sh):
-    """自動尋找試算表中的總成績分頁（支援「總成績表」或「期末總表」）"""
-    for title in ["總成績表", "期末總表"]:
-        try:
-            return sh.worksheet(title)
-        except Exception:
-            continue
+def get_class_summary_worksheet(sh, class_name, create_if_missing=False):
+    """專屬尋找「總成績_<班級名稱>」分頁（絕不寫入共用總成績表）"""
+    all_ws = sh.worksheets()
+    title_map = {ws.title.strip(): ws for ws in all_ws}
+    clean_cls = class_name.strip()
+
+    candidates = [
+        f"總成績_{clean_cls}",
+        f"總成績-{clean_cls}",
+        f"總成績表_{clean_cls}",
+        f"總成績表-{clean_cls}"
+    ]
+    for cand in candidates:
+        if cand in title_map:
+            return title_map[cand]
+
+    for t, ws in title_map.items():
+        if "總成績" in t and clean_cls and clean_cls in t:
+            return ws
+
+    if create_if_missing and clean_cls:
+        new_ws = sh.add_worksheet(title=f"總成績_{clean_cls}", rows=200, cols=25)
+        new_ws.append_row(["學號", "姓名"], value_input_option="USER_ENTERED")
+        return new_ws
+
     return None
 
 def sync_single_score_to_summary(sh, class_name, exam_title, student_id, student_name, score):
-    """將單筆交卷成績直接寫入總成績表對應學號與測驗欄位"""
-    ws_sum = get_summary_worksheet(sh)
+    """將單筆交卷成績直接寫入「總成績_<班級名稱>」對應學號與測驗欄位（保留原有公式欄）"""
+    ws_sum = get_class_summary_worksheet(sh, class_name, create_if_missing=True)
     if not ws_sum:
         return
 
     all_vals = ws_sum.get_all_values()
     if not all_vals:
-        ws_sum.append_row(["班級", "學號", "姓名", exam_title], value_input_option="USER_ENTERED")
+        ws_sum.append_row(["學號", "姓名", exam_title], value_input_option="USER_ENTERED")
         all_vals = ws_sum.get_all_values()
 
     headers = [str(h).strip() for h in all_vals[0]]
@@ -226,8 +242,7 @@ def sync_single_score_to_summary(sh, class_name, exam_title, student_id, student
     for r_idx in range(1, len(all_vals)):
         row = all_vals[r_idx]
         r_id = str(row[id_col_idx]).strip().upper() if len(row) > id_col_idx else ""
-        r_cls = str(row[class_col_idx]).strip() if (class_col_idx is not None and len(row) > class_col_idx) else class_name
-        if r_id == student_id.upper() and (class_col_idx is None or not r_cls or r_cls == class_name):
+        if r_id == student_id.upper():
             target_row_num = r_idx + 1
             break
 
@@ -245,13 +260,10 @@ def sync_single_score_to_summary(sh, class_name, exam_title, student_id, student
         ws_sum.append_row(new_row, value_input_option="USER_ENTERED")
 
 def sync_all_exam_scores_to_summary(class_name, exam_title, roster_dict):
-    """老師後台手動一鍵同步整班成績至總成績表（並確保本班名單都在總成績表內）"""
+    """老師後台一鍵同步整班成績至「總成績_<班級名稱>」（逐格精準更新，不破壞您原本的試算表公式）"""
     client = get_gsheet_client()
     sh = client.open(SHEET_NAME)
-    ws_sum = get_summary_worksheet(sh)
-    if not ws_sum:
-        ws_sum = sh.add_worksheet(title="總成績表", rows=200, cols=20)
-        ws_sum.append_row(["班級", "學號", "姓名", exam_title], value_input_option="USER_ENTERED")
+    ws_sum = get_class_summary_worksheet(sh, class_name, create_if_missing=True)
 
     ws_res = sh.worksheet("成績紀錄")
     ensure_results_headers(ws_res)
@@ -272,7 +284,7 @@ def sync_all_exam_scores_to_summary(class_name, exam_title, roster_dict):
 
     all_vals = ws_sum.get_all_values()
     if not all_vals:
-        ws_sum.append_row(["班級", "學號", "姓名", exam_title], value_input_option="USER_ENTERED")
+        ws_sum.append_row(["學號", "姓名", exam_title], value_input_option="USER_ENTERED")
         all_vals = ws_sum.get_all_values()
 
     headers = [str(h).strip() for h in all_vals[0]]
@@ -284,42 +296,48 @@ def sync_all_exam_scores_to_summary(class_name, exam_title, roster_dict):
         exam_col_idx = headers.index(exam_title)
     else:
         exam_col_idx = len(headers)
-        headers.append(exam_title)
+        ws_sum.update_cell(1, exam_col_idx + 1, exam_title)
 
-    max_cols = max(len(headers), exam_col_idx + 1)
-    padded_headers = headers + [""] * (max_cols - len(headers))
-
-    updated_rows = [padded_headers]
-    existing_ids_in_class = set()
-
+    # 僅更新目標測驗那一欄（不覆蓋整張表，確保右方的總平均公式完好無損）
+    col_letter = gspread.utils.rowcol_to_a1(1, exam_col_idx + 1).rstrip("1")
+    existing_ids = {}
     for r_idx in range(1, len(all_vals)):
-        row = list(all_vals[r_idx])
-        if len(row) < max_cols:
-            row.extend([""] * (max_cols - len(row)))
-        r_id = str(row[id_col_idx]).strip().upper()
-        r_cls = str(row[class_col_idx]).strip() if class_col_idx is not None else class_name
-        if r_id and (class_col_idx is None or not r_cls or r_cls == class_name):
-            existing_ids_in_class.add(r_id)
-            if r_id in score_map:
-                row[exam_col_idx] = score_map[r_id]
-        updated_rows.append(row)
+        row = all_vals[r_idx]
+        r_id = str(row[id_col_idx]).strip().upper() if len(row) > id_col_idx else ""
+        if r_id:
+            existing_ids[r_id] = r_idx + 1
 
+    cell_updates = []
+    for sid, sc in score_map.items():
+        if sid in existing_ids:
+            cell_updates.append({
+                "range": f"{col_letter}{existing_ids[sid]}",
+                "values": [[sc]]
+            })
+
+    if cell_updates:
+        ws_sum.batch_update(cell_updates, value_input_option="USER_ENTERED")
+
+    # 若有尚未列入該班總成績表的名單學號，補在最下方
     all_target_ids = list(roster_dict.keys()) + [sid for sid in score_map.keys() if sid not in roster_dict]
+    rows_to_append = []
     for sid in all_target_ids:
-        if sid not in existing_ids_in_class:
-            new_row = [""] * max_cols
+        if sid not in existing_ids:
+            new_row = [""] * (exam_col_idx + 1)
             if class_col_idx is not None:
                 new_row[class_col_idx] = class_name
-            new_row[id_col_idx] = sid
-            if name_col_idx < max_cols:
+            if id_col_idx < len(new_row):
+                new_row[id_col_idx] = sid
+            if name_col_idx < len(new_row):
                 new_row[name_col_idx] = name_map.get(sid, "")
             if sid in score_map:
                 new_row[exam_col_idx] = score_map[sid]
-            updated_rows.append(new_row)
+            rows_to_append.append(new_row)
 
-    ws_sum.clear()
-    ws_sum.update("A1", updated_rows, value_input_option="USER_ENTERED")
-    return len(score_map)
+    if rows_to_append:
+        ws_sum.append_rows(rows_to_append, value_input_option="USER_ENTERED")
+
+    return len(score_map), ws_sum.title
 
 def clear_current_exam_records(class_name, exam_title):
     """清理本班本場測驗在「成績紀錄」中的所有紀錄（不影響其他班級或其他測驗）"""
@@ -349,7 +367,7 @@ def clear_current_exam_records(class_name, exam_title):
     return deleted_count
 
 def save_or_update_result_to_sheet(row_data):
-    """交卷寫入「成績紀錄」並同步寫入「總成績表」：遇 429 流量尖峰自動重試 3 次"""
+    """交卷寫入「成績紀錄」並同步寫入「總成績_<班級>」：遇 429 流量尖峰自動重試 3 次"""
     for attempt in range(3):
         try:
             client = get_gsheet_client()
@@ -519,12 +537,12 @@ if is_admin_mode:
 
     tool_c1, tool_c2 = st.columns(2)
     with tool_c1:
-        with st.expander("📤 同步成績至「總成績表」", expanded=False):
-            st.caption(f"將「**{class_name} - {exam_title}**」所有已交卷分數寫入「總成績表」對應學號欄位（自動建立測驗欄位）。")
-            if st.button("📊 立即同步本場成績至總成績表", use_container_width=True, type="primary"):
-                with st.spinner("正在同步成績至總成績表..."):
-                    synced_cnt = sync_all_exam_scores_to_summary(class_name, exam_title, current_class_roster)
-                st.success(f"✅ 已成功同步 **{synced_cnt}** 筆「{exam_title}」成績至總成績表！")
+        with st.expander(f"📤 同步成績至「總成績_{class_name}」", expanded=False):
+            st.caption(f"將「**{class_name} - {exam_title}**」所有已交卷分數寫入「`總成績_{class_name}`」對應學號欄位。")
+            if st.button(f"📊 立即同步至「總成績_{class_name}」", use_container_width=True, type="primary"):
+                with st.spinner(f"正在同步成績至「總成績_{class_name}」..."):
+                    synced_cnt, target_tab = sync_all_exam_scores_to_summary(class_name, exam_title, current_class_roster)
+                st.success(f"✅ 已成功同步 **{synced_cnt}** 筆「{exam_title}」成績至「**{target_tab}**」！")
     with tool_c2:
         with st.expander("🧹 清理考場（重置本場作答紀錄）", expanded=False):
             st.caption(f"僅清除「**{class_name} - {exam_title}**」在「成績紀錄」中的測試／作答紀錄，不影響其他班級或其他單元。")
