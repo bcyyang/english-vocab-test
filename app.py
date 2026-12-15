@@ -52,11 +52,25 @@ def get_gsheet_client():
 SHEET_NAME = st.secrets.get("SHEET_NAME", "大一英文線上單字測驗資料庫")
 ADMIN_PASSWORD = str(st.secrets.get("ADMIN_PASSWORD", "nuu1234"))
 SYSTEM_SHEETS = {"考場設定", "成績紀錄", "學生名單", "期末總表", "總成績表", "助教操作說明"}
+EXPECTED_RES_HEADERS = ["交卷時間", "班級", "測驗名稱", "學號", "姓名", "總分", "作答狀態", "錯題明細"]
 
 def format_num(val):
     """整數顯示為整數（如 85），有小數則保留小數（如 87.5）"""
     f_val = round(float(val), 2)
     return int(f_val) if f_val.is_integer() else f_val
+
+def ensure_results_headers(ws_res):
+    """確保「成績紀錄」分頁具備標準 8 欄標題，避免欄位錯位導致後台撈不到資料"""
+    all_vals = ws_res.get_all_values()
+    if not all_vals:
+        ws_res.append_row(EXPECTED_RES_HEADERS, value_input_option="USER_ENTERED")
+        return
+    first_row = [str(c).strip() for c in all_vals[0]]
+    if "班級" not in first_row and "測驗名稱" in first_row:
+        # 舊版 7 欄格式：自動在 B 欄插入「班級」並補齊標題
+        ws_res.insert_cols([["班級"] + ["未指定班級"] * (len(all_vals) - 1)], col=2)
+    elif first_row[:8] != EXPECTED_RES_HEADERS:
+        ws_res.update("A1:H1", [EXPECTED_RES_HEADERS], value_input_option="USER_ENTERED")
 
 # 快取 15 秒：全班 60 人同時登入與打字也只會共用同一份快取，徹底避免 Google Sheets API 429 超限
 @st.cache_data(ttl=15, show_spinner=False)
@@ -142,6 +156,7 @@ def lock_student_seat(class_name, exam_title, student_id, student_name):
             client = get_gsheet_client()
             sh = client.open(SHEET_NAME)
             ws_res = sh.worksheet("成績紀錄")
+            ensure_results_headers(ws_res)
             existing = ws_res.get_all_records()
             
             for r in existing:
@@ -168,6 +183,7 @@ def lock_student_seat(class_name, exam_title, student_id, student_name):
                 "尚未交卷"
             ]
             ws_res.append_row(lock_row, value_input_option="USER_ENTERED")
+            load_results_df.clear()
             return True, "OK"
         except Exception as e:
             if "429" in str(e) and attempt < 2:
@@ -238,9 +254,9 @@ def sync_all_exam_scores_to_summary(class_name, exam_title, roster_dict):
         ws_sum.append_row(["班級", "學號", "姓名", exam_title], value_input_option="USER_ENTERED")
 
     ws_res = sh.worksheet("成績紀錄")
+    ensure_results_headers(ws_res)
     res_records = ws_res.get_all_records()
 
-    # 整理本班本場測驗已交卷成績
     score_map = {}
     name_map = dict(roster_dict)
     for r in res_records:
@@ -270,7 +286,6 @@ def sync_all_exam_scores_to_summary(class_name, exam_title, roster_dict):
         exam_col_idx = len(headers)
         headers.append(exam_title)
 
-    # 確保足夠欄數
     max_cols = max(len(headers), exam_col_idx + 1)
     padded_headers = headers + [""] * (max_cols - len(headers))
 
@@ -289,7 +304,6 @@ def sync_all_exam_scores_to_summary(class_name, exam_title, roster_dict):
                 row[exam_col_idx] = score_map[r_id]
         updated_rows.append(row)
 
-    # 將尚未在總成績表內的本班學生補入
     all_target_ids = list(roster_dict.keys()) + [sid for sid in score_map.keys() if sid not in roster_dict]
     for sid in all_target_ids:
         if sid not in existing_ids_in_class:
@@ -312,6 +326,7 @@ def clear_current_exam_records(class_name, exam_title):
     client = get_gsheet_client()
     sh = client.open(SHEET_NAME)
     ws_res = sh.worksheet("成績紀錄")
+    ensure_results_headers(ws_res)
     all_vals = ws_res.get_all_values()
     if len(all_vals) <= 1:
         return 0
@@ -340,6 +355,7 @@ def save_or_update_result_to_sheet(row_data):
             client = get_gsheet_client()
             sh = client.open(SHEET_NAME)
             ws_res = sh.worksheet("成績紀錄")
+            ensure_results_headers(ws_res)
             all_values = ws_res.get_all_values()
             
             target_class = str(row_data[1]).strip()
@@ -364,7 +380,8 @@ def save_or_update_result_to_sheet(row_data):
             if not updated_existing:
                 ws_res.append_row(row_data, value_input_option="USER_ENTERED")
 
-            # 同步寫入總成績表（不影響主交卷流程）
+            load_results_df.clear()
+
             try:
                 sync_single_score_to_summary(sh, target_class, target_exam, target_id, target_name, target_score)
             except Exception:
@@ -381,6 +398,7 @@ def load_results_df():
     client = get_gsheet_client()
     sh = client.open(SHEET_NAME)
     ws_res = sh.worksheet("成績紀錄")
+    ensure_results_headers(ws_res)
     records = ws_res.get_all_records()
     return pd.DataFrame(records) if records else pd.DataFrame()
 
@@ -491,6 +509,7 @@ if is_admin_mode:
                 st.rerun()
     with top_c3:
         if st.button("🔄 刷新", use_container_width=True):
+            load_exam_data.clear()
             load_results_df.clear()
             st.rerun()
         if st.button("🚪 登出", use_container_width=True):
@@ -498,7 +517,6 @@ if is_admin_mode:
             st.query_params.clear()
             st.rerun()
 
-    # 考場管理快捷工具列（同步總成績表 ＋ 清理考場）
     tool_c1, tool_c2 = st.columns(2)
     with tool_c1:
         with st.expander("📤 同步成績至「總成績表」", expanded=False):
@@ -509,7 +527,7 @@ if is_admin_mode:
                 st.success(f"✅ 已成功同步 **{synced_cnt}** 筆「{exam_title}」成績至總成績表！")
     with tool_c2:
         with st.expander("🧹 清理考場（重置本場作答紀錄）", expanded=False):
-            st.caption(f"僅清除「**{class_name} - {exam_title}**」在「成績紀錄」中的測試／作答紀錄，不影響其他班級或單元。")
+            st.caption(f"僅清除「**{class_name} - {exam_title}**」在「成績紀錄」中的測試／作答紀錄，不影響其他班級或其他單元。")
             confirm_clean = st.checkbox("我確認要清空本場測驗的所有作答與交卷紀錄", key="confirm_clean_chk")
             if st.button("🗑️ 執行清理考場", use_container_width=True, disabled=not confirm_clean):
                 with st.spinner("正在清理本場考場紀錄..."):
@@ -599,10 +617,15 @@ if is_admin_mode:
 
     df_res = load_results_df()
     if not df_res.empty and "測驗名稱" in df_res.columns:
-        df_curr = df_res[
-            (df_res["測驗名稱"].astype(str).str.strip() == exam_title) &
-            (df_res["班級"].astype(str).str.strip() == class_name)
-        ].copy() if "班級" in df_res.columns else df_res[df_res["測驗名稱"].astype(str).str.strip() == exam_title].copy()
+        df_res["測驗名稱_clean"] = df_res["測驗名稱"].astype(str).str.strip()
+        if "班級" in df_res.columns:
+            df_res["班級_clean"] = df_res["班級"].astype(str).str.strip()
+            df_curr = df_res[
+                (df_res["測驗名稱_clean"] == exam_title.strip()) &
+                ((df_res["班級_clean"] == class_name.strip()) | (df_res["班級_clean"] == "未指定班級"))
+            ].copy()
+        else:
+            df_curr = df_res[df_res["測驗名稱_clean"] == exam_title.strip()].copy()
     else:
         df_curr = pd.DataFrame()
 
@@ -638,6 +661,9 @@ if is_admin_mode:
         )
     else:
         st.info("目前尚無學生入場或交卷，點擊上方「🔄 刷新」即可即時查看。")
+        if not df_res.empty:
+            with st.expander("🔍 檢視資料庫所有紀錄（排查班級或測驗名稱是否不同）", expanded=False):
+                st.dataframe(df_res.iloc[::-1].head(10), use_container_width=True, hide_index=True)
 
     st.stop()
 
