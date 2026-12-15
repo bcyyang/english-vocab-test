@@ -23,6 +23,24 @@ st.markdown("""
     .stTextInput input {
         font-size: 18px !important;
         padding: 10px !important;
+        -webkit-user-select: text !important;
+        user-select: text !important;
+    }
+    /* 禁止長按選取題目文字與跳出手機系統選單（保留輸入框可正常打字） */
+    .no-copy-zone, .no-copy-zone * {
+        -webkit-touch-callout: none !important;
+        -webkit-user-select: none !important;
+        -khtml-user-select: none !important;
+        -moz-user-select: none !important;
+        -ms-user-select: none !important;
+        user-select: none !important;
+    }
+    /* 隱藏供 JS 觸發的違規強制交卷按鈕 */
+    button[kind="secondaryFormSubmit"], div[data-testid="stButton"]:has(button:contains("HIDDEN_VIOLATION_SUBMIT")) {
+        position: fixed !important;
+        left: -9999px !important;
+        opacity: 0 !important;
+        pointer-events: none !important;
     }
     </style>
 """, unsafe_allow_html=True)
@@ -385,7 +403,7 @@ if st.session_state.stage == "login":
     st.error(
         "🚨 **考場提醒（請務必留意）：**\n"
         "1. 作答時**請勿點擊任何彈出通知**；建議先從手機螢幕上方往下滑，開啟有 **「月亮圖示」的勿擾模式**（⚠️ 切勿開啟飛機圖示的飛航模式，以免斷網無法交卷）。\n"
-        "2. 按下開始測驗後，**嚴禁切換分頁、跳出瀏覽器、下拉通知欄或使用分割畫面**。\n"
+        "2. 按下開始測驗後，**嚴禁切換其他 App、切換分頁、跳出瀏覽器或使用分割畫面**。\n"
         f"3. 系統偵測離開考試畫面超過 **{grace_sec} 秒**，將直接判定違規並**強制自動交卷鎖定**！"
     )
 
@@ -423,13 +441,8 @@ if st.session_state.stage == "login":
         st.query_params["admin"] = "1"
         st.rerun()
 
-# ================= 階段 2：防切屏＋防翻譯＋全螢幕作答畫面 =================
+# ================= 階段 2：防切屏（時間戳記比對版）＋防翻譯＋防長按複製 =================
 elif st.session_state.stage == "exam":
-    if st.query_params.get("cheated") == "1":
-        st.query_params.clear()
-        grade_and_submit(reason="⚠️ 切屏或退出全螢幕違規強制交卷")
-        st.rerun()
-
     elapsed = time.time() - st.session_state.start_timestamp
     remaining = max(0, int(time_limit_sec - elapsed))
     if remaining <= 0:
@@ -438,6 +451,11 @@ elif st.session_state.stage == "exam":
 
     st.subheader(f"✍️ {exam_title}")
     st.info(f"考生：**{st.session_state.student_id} {st.session_state.student_name}** ｜ 每題 **{format_num(points_per_q)} 分**（滿分 {full_score} 分）")
+
+    # 隱藏的 Streamlit 原生按鈕：供前端 JS 偵測切屏違規時直接點擊，繞過 iframe 網址沙盒限制
+    if st.button("HIDDEN_VIOLATION_SUBMIT", key="hidden_violation_btn"):
+        grade_and_submit(reason="⚠️ 切屏或切換 App 違規強制交卷")
+        st.rerun()
 
     grace_ms = int(grace_sec * 1000)
     anti_cheat_js = f"""
@@ -450,8 +468,9 @@ elif st.session_state.stage == "exam":
     <script>
     const parentDoc = window.parent.document;
     const parentWin = window.parent;
+    const GRACE_MS = {grace_ms};
 
-    // 1. 禁止瀏覽器內建翻譯（鎖死右上角三個點 -> 翻譯）
+    // 1. 禁止瀏覽器內建翻譯
     parentDoc.documentElement.setAttribute('translate', 'no');
     parentDoc.documentElement.classList.add('notranslate');
     if (!parentDoc.querySelector('meta[name="google"]')) {{
@@ -461,7 +480,24 @@ elif st.session_state.stage == "exam":
         parentDoc.head.appendChild(meta);
     }}
 
-    // 2. 嘗試自動進入全螢幕（隱藏瀏覽器網址列與右上角三個點選單）
+    // 2. 全面鎖死長按彈出選單、選取文字與複製（輸入框 input 除外）
+    if (!parentWin.__antiCopyInstalled) {{
+        parentWin.__antiCopyInstalled = true;
+        parentDoc.addEventListener('contextmenu', function(e) {{
+            if (e.target.tagName !== 'INPUT') e.preventDefault();
+        }}, {{ passive: false }});
+        parentDoc.addEventListener('selectstart', function(e) {{
+            if (e.target.tagName !== 'INPUT') e.preventDefault();
+        }}, {{ passive: false }});
+        parentDoc.addEventListener('copy', function(e) {{
+            if (e.target.tagName !== 'INPUT') e.preventDefault();
+        }}, {{ passive: false }});
+        parentDoc.addEventListener('cut', function(e) {{
+            if (e.target.tagName !== 'INPUT') e.preventDefault();
+        }}, {{ passive: false }});
+    }}
+
+    // 3. 嘗試進入全螢幕
     let wasFullscreen = false;
     function enterFullScreen() {{
         const el = parentDoc.documentElement;
@@ -474,7 +510,7 @@ elif st.session_state.stage == "exam":
     }}
     enterFullScreen();
 
-    // 3. 關閉手機鍵盤自動拼字檢查與記憶建議
+    // 4. 關閉手機鍵盤自動拼字檢查與記憶建議
     function disableAutocomplete() {{
         const inputs = parentDoc.querySelectorAll('input[type="text"]');
         inputs.forEach(inp => {{
@@ -488,53 +524,92 @@ elif st.session_state.stage == "exam":
     disableAutocomplete();
     setInterval(disableAutocomplete, 1000);
 
-    // 4. 離開分頁、失去焦點或中途退出全螢幕超過寬限秒數即鎖卷
-    let leaveTimer = null;
-    function triggerViolation() {{
-        const url = new URL(parentWin.location.href);
-        url.searchParams.set('cheated', '1');
-        parentWin.location.href = url.toString();
-    }}
+    // 5. 絕對時間差偵測（專治手機切到其他 App 時 JS 計時器被系統凍結的問題）
+    let leftAt = null;
+    let violated = false;
 
-    function handleLeave() {{
-        if (!leaveTimer) {{
-            leaveTimer = setTimeout(triggerViolation, {grace_ms});
+    function fireViolationSubmit() {{
+        if (violated) return;
+        violated = true;
+        // 顯示即時紅色警告遮罩，讓學生切回來的瞬間立刻看到警語
+        const banner = document.getElementById('timer-box');
+        if (banner) {{
+            banner.style.background = '#dc3545';
+            banner.style.color = '#ffffff';
+            banner.innerText = '🚨 偵測到離開測驗畫面違規！正在強制自動交卷...';
+        }}
+        // 直接點擊隱藏的 Streamlit 原生違規交卷按鈕
+        const buttons = parentDoc.querySelectorAll('button');
+        let clicked = false;
+        buttons.forEach(b => {{
+            if (b.innerText.includes('HIDDEN_VIOLATION_SUBMIT')) {{
+                b.click();
+                clicked = true;
+            }}
+        }});
+        // 備援：若找不到隱藏按鈕，改點正常交卷按鈕
+        if (!clicked) {{
+            buttons.forEach(b => {{
+                if (b.innerText.includes('確認交卷')) b.click();
+            }});
         }}
     }}
 
-    function handleReturn() {{
-        if (leaveTimer) {{
-            clearTimeout(leaveTimer);
-            leaveTimer = null;
+    function markLeft() {{
+        if (!leftAt) {{
+            leftAt = Date.now();
         }}
     }}
+
+    function checkReturn() {{
+        if (leftAt) {{
+            const awayDuration = Date.now() - leftAt;
+            if (awayDuration >= GRACE_MS) {{
+                fireViolationSubmit();
+            }} else {{
+                leftAt = null;
+            }}
+        }}
+    }}
+
+    // 每 300 毫秒主動巡檢一次狀態與時間差（只要手機切回螢幕或還沒凍結就會立刻抓到）
+    setInterval(function() {{
+        if (parentDoc.hidden || !parentDoc.hasFocus()) {{
+            markLeft();
+        }}
+        if (leftAt && (Date.now() - leftAt >= GRACE_MS)) {{
+            fireViolationSubmit();
+        }}
+    }}, 300);
 
     parentDoc.addEventListener('visibilitychange', function() {{
         if (parentDoc.hidden) {{
-            handleLeave();
+            markLeft();
         }} else {{
-            handleReturn();
+            checkReturn();
         }}
     }});
 
-    parentWin.addEventListener('blur', handleLeave);
-    parentWin.addEventListener('focus', handleReturn);
+    parentWin.addEventListener('blur', markLeft);
+    parentWin.addEventListener('pagehide', markLeft);
+    parentWin.addEventListener('focus', checkReturn);
+    parentWin.addEventListener('pageshow', checkReturn);
 
     parentDoc.addEventListener('fullscreenchange', function() {{
         if (parentDoc.fullscreenElement) {{
             wasFullscreen = true;
-            handleReturn();
+            checkReturn();
         }} else if (wasFullscreen) {{
-            handleLeave();
+            markLeft();
         }}
     }});
 
-    // 5. 倒數計時器
-    let timeLeft = {remaining};
+    // 6. 倒數計時器（同樣改用絕對時間差，避免手機鎖屏後時間不準）
+    const endTime = Date.now() + ({remaining} * 1000);
     const cdEl = document.getElementById('countdown');
     const timerInterval = setInterval(function() {{
-        timeLeft -= 1;
-        if (timeLeft <= 0) {{
+        const secsLeft = Math.max(0, Math.ceil((endTime - Date.now()) / 1000));
+        if (secsLeft <= 0) {{
             clearInterval(timerInterval);
             cdEl.innerText = "0 (正在自動交卷...)";
             const buttons = parentDoc.querySelectorAll('button');
@@ -542,20 +617,24 @@ elif st.session_state.stage == "exam":
                 if (b.innerText.includes('確認交卷')) b.click();
             }});
         }} else {{
-            cdEl.innerText = timeLeft;
-            if (timeLeft <= 30) {{
+            cdEl.innerText = secsLeft;
+            if (secsLeft <= 30) {{
                 document.getElementById('timer-box').style.background = '#f8d7da';
                 document.getElementById('timer-box').style.color = '#721c24';
             }}
         }}
-    }}, 1000);
+    }}, 500);
     </script>
     """
     components.html(anti_cheat_js, height=65)
 
-    # 題目作答區：加上 notranslate 防止任何翻譯外掛修改題目文字
+    # 題目作答區：加上 notranslate 與 no-copy-zone 徹底封鎖長按選取與複製
     for idx, q in enumerate(st.session_state.shuffled_questions, 1):
-        st.markdown(f'<div translate="no" class="notranslate"><strong>{idx}. {q["sentence"]}</strong></div>', unsafe_allow_html=True)
+        st.markdown(
+            f'<div translate="no" class="notranslate no-copy-zone" style="font-size:17px; line-height:1.6; margin-bottom:6px;">'
+            f'<strong>{idx}. {q["sentence"]}</strong></div>',
+            unsafe_allow_html=True
+        )
         num_blanks = len(q["blanks"])
         if num_blanks == 1:
             st.text_input(
