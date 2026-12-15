@@ -383,8 +383,8 @@ if st.session_state.stage == "login":
         st.stop()
 
     st.error(
-        "🚨 **防作弊考場規則（請務必遵守）：**\n"
-        "1. 考前請先開啟手機 **「勿擾模式」**，避免通訊軟體通知彈出。\n"
+        "🚨 **考場提醒（請務必留意）：**\n"
+        "1. 作答時**請勿點擊任何彈出通知**；建議先從手機螢幕上方往下滑，開啟有 **「月亮圖示」的勿擾模式**（⚠️ 切勿開啟飛機圖示的飛航模式，以免斷網無法交卷）。\n"
         "2. 按下開始測驗後，**嚴禁切換分頁、跳出瀏覽器、下拉通知欄或使用分割畫面**。\n"
         f"3. 系統偵測離開考試畫面超過 **{grace_sec} 秒**，將直接判定違規並**強制自動交卷鎖定**！"
     )
@@ -392,7 +392,7 @@ if st.session_state.stage == "login":
     with st.form("login_form"):
         s_id = st.text_input("學號（請輸入完整學號）", placeholder="例如：U11301001")
         s_name = st.text_input("中文姓名", placeholder="例如：王小明")
-        submitted = st.form_submit_button("🚀 我已開啟勿擾模式，開始作答", use_container_width=True, type="primary")
+        submitted = st.form_submit_button("🚀 我已了解規則，開始作答", use_container_width=True, type="primary")
 
         if submitted:
             if not s_id.strip() or not s_name.strip():
