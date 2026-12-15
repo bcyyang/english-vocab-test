@@ -570,7 +570,7 @@ if is_admin_mode:
         st.markdown(f"**目前測驗：** `{exam_title}`")
         roster_badge = f"（已連動 `名單_{class_name}` 共 {len(current_class_roster)} 人）" if current_class_roster else "（無名單限制）"
         st.markdown(f"**班級 / 題庫：** `{class_name}` {roster_badge} ｜ `{current_bank}`")
-        st.markdown(f"**配分規則：** `{len(all_questions)} 題 × {format_num(points_per_q)} 分 = 滿分 {full_score} 分`")
+        st.markdown(f"**配分規則：** `{len(all_questions)} 題 × {format_num(points_per_q)} 分 = 滿分 {full_score} 分`（多格題按格數均分）")
     with top_c2:
         if exam_status == "開放中":
             st.success("🟢 考場狀態：**開放中**（學生交卷後暫隱藏正解）")
@@ -635,7 +635,7 @@ if is_admin_mode:
                     new_class_name = st.text_input("🏫 班級名稱（建立「名單_班級名稱」分頁可啟用下拉選單）", value=class_name)
 
                 new_points_per_q = st.number_input(
-                    "🎯 每題配分（單題分數，支援小數如 2.5）",
+                    "🎯 每題配分（單題分數，支援小數如 2.5；雙格題自動切半計分）",
                     min_value=0.5,
                     max_value=100.0,
                     value=float(points_per_q),
@@ -683,7 +683,7 @@ if is_admin_mode:
             st.markdown(f"### 📝 {exam_title}")
             st.markdown(
                 f"- **班級：** {class_name}\n"
-                f"- **題數與配分：** 共 {len(all_questions)} 題，每題 {format_num(points_per_q)} 分（滿分 {full_score} 分）\n"
+                f"- **題數與配分：** 共 {len(all_questions)} 題，每題 {format_num(points_per_q)} 分（滿分 {full_score} 分；多格題按格數均分）\n"
                 f"- **作答限時：** {time_limit_sec // 60} 分 {time_limit_sec % 60} 秒\n"
                 f"- **防作弊規定：** 離開考試畫面或退出全螢幕超過 **{grace_sec} 秒** 系統將直接強制交卷鎖定！"
             )
@@ -695,21 +695,22 @@ if is_admin_mode:
     st.stop()
 
 # =====================================================================
-# 📱 學生端：閱卷與寫入函式
+# 📱 學生端：閱卷與寫入函式（多格題按答對格數比例平均計分）
 # =====================================================================
 def grade_and_submit(reason="正常交卷"):
     if st.session_state.stage == "submitted":
         return
     
     questions = st.session_state.shuffled_questions
-    correct_count = 0
+    total_earned_points = 0.0
     teacher_wrong_list = []
     student_wrong_nums = []
     review_records = []
 
     for idx, q in enumerate(questions, 1):
         blanks = q["blanks"]
-        all_blanks_correct = True
+        num_blanks = len(blanks)
+        correct_blanks = 0
         user_inputs_disp = []
         expected_disp = []
 
@@ -717,26 +718,39 @@ def grade_and_submit(reason="正常交卷"):
             u_ans = st.session_state.get(f"ans_{q['id']}_{b_idx}", "").strip().lower()
             user_inputs_disp.append(u_ans if u_ans else "(未填)")
             expected_disp.append(" / ".join(valid_ans_list))
-            if u_ans not in valid_ans_list:
-                all_blanks_correct = False
+            if u_ans in valid_ans_list:
+                correct_blanks += 1
 
-        if all_blanks_correct:
-            correct_count += 1
+        if num_blanks > 0:
+            q_earned = points_per_q * (correct_blanks / num_blanks)
         else:
+            q_earned = 0.0
+        total_earned_points += q_earned
+
+        is_full_correct = (correct_blanks == num_blanks and num_blanks > 0)
+        is_partial_correct = (0 < correct_blanks < num_blanks)
+
+        if not is_full_correct:
             teacher_wrong_list.append(
                 f"Q{q['id']}:{' ; '.join(user_inputs_disp)}→{' ; '.join(expected_disp)}"
             )
-            student_wrong_nums.append(f"第 {idx} 題")
+            if is_partial_correct:
+                student_wrong_nums.append(f"第 {idx} 題（對 {correct_blanks}/{num_blanks} 格）")
+            else:
+                student_wrong_nums.append(f"第 {idx} 題")
 
         review_records.append({
             "num": idx,
             "sentence": q["sentence"],
             "user_ans": " ； ".join(user_inputs_disp),
             "correct_ans": " ； ".join(expected_disp),
-            "is_correct": all_blanks_correct
+            "is_correct": is_full_correct,
+            "is_partial": is_partial_correct,
+            "earned_points": format_num(q_earned),
+            "max_points": format_num(points_per_q)
         })
 
-    score = format_num(correct_count * points_per_q)
+    score = format_num(total_earned_points)
     teacher_wrong_str = " | ".join(teacher_wrong_list) if teacher_wrong_list else "全對"
     student_wrong_str = "、".join(student_wrong_nums) if student_wrong_nums else "無（全對）"
     
@@ -896,7 +910,7 @@ elif st.session_state.stage == "exam":
         st.rerun()
 
     st.subheader(f"✍️ {exam_title}")
-    st.info(f"考生：**{st.session_state.student_id} {st.session_state.student_name}** ｜ 每題 **{format_num(points_per_q)} 分**（滿分 {full_score} 分）")
+    st.info(f"考生：**{st.session_state.student_id} {st.session_state.student_name}** ｜ 每題 **{format_num(points_per_q)} 分**（滿分 {full_score} 分；多格題按格數均分）")
 
     if st.button("VIOLATION_AUTO_SUBMIT", key="hidden_violation_btn"):
         grade_and_submit(reason="⚠️ 切屏或退出全螢幕違規強制交卷")
@@ -1144,7 +1158,7 @@ elif st.session_state.stage == "submitted":
         label=f"考生：{st.session_state.student_id} {st.session_state.student_name}（滿分 {full_score} 分）",
         value=f"{st.session_state.final_score} 分"
     )
-    st.write(f"**答錯題號（畫面題序）：** {st.session_state.student_wrong_ids}")
+    st.write(f"**扣分題號（畫面題序）：** {st.session_state.student_wrong_ids}")
 
     st.divider()
 
@@ -1173,15 +1187,22 @@ elif st.session_state.stage == "submitted":
         records = st.session_state.get("student_review_records", [])
         if records:
             for rec in records:
+                pts_badge = f"（得 {rec.get('earned_points', 0)} / {rec.get('max_points', format_num(points_per_q))} 分）"
                 if rec["is_correct"]:
                     st.markdown(
-                        f"✅ **第 {rec['num']} 題：** {rec['sentence']}<br/>"
-                        f"<span style='color:#155724; margin-left:1.5em;'>你的作答：<b>{rec['user_ans']}</b>（正確）</span>",
+                        f"✅ **第 {rec['num']} 題：** {rec['sentence']} {pts_badge}<br/>"
+                        f"<span style='color:#155724; margin-left:1.5em;'>你的作答：<b>{rec['user_ans']}</b>（全對）</span>",
+                        unsafe_allow_html=True
+                    )
+                elif rec.get("is_partial"):
+                    st.markdown(
+                        f"⚠️ **第 {rec['num']} 題：** {rec['sentence']} {pts_badge}<br/>"
+                        f"<span style='color:#856404; margin-left:1.5em;'>你的作答：<b>{rec['user_ans']}</b> ｜ 正確答案：<b style='color:#0c5460;'>{rec['correct_ans']}</b></span>",
                         unsafe_allow_html=True
                     )
                 else:
                     st.markdown(
-                        f"❌ **第 {rec['num']} 題：** {rec['sentence']}<br/>"
+                        f"❌ **第 {rec['num']} 題：** {rec['sentence']} {pts_badge}<br/>"
                         f"<span style='color:#721c24; margin-left:1.5em;'>你的作答：<s>{rec['user_ans']}</s> ｜ 正確答案：<b style='color:#0c5460;'>{rec['correct_ans']}</b></span>",
                         unsafe_allow_html=True
                     )
