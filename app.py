@@ -58,7 +58,7 @@ def get_gsheet_client():
 
 SHEET_NAME = st.secrets.get("SHEET_NAME", "大一英文線上單字測驗資料庫")
 ADMIN_PASSWORD = str(st.secrets.get("ADMIN_PASSWORD", "nuu1234"))
-SYSTEM_SHEETS = {"考場設定", "成績紀錄", "期末總表", "總成績表", "助教操作說明"}
+SYSTEM_SHEETS = {"考場設定", "成績紀錄", "學生名單", "期末總表", "總成績表", "助教操作說明"}
 
 def format_num(val):
     """整數顯示為整數（如 85），有小數則保留小數（如 87.5）"""
@@ -69,17 +69,43 @@ def load_exam_data():
     client = get_gsheet_client()
     sh = client.open(SHEET_NAME)
     
-    # 取得所有工作表名稱，自動篩選出題庫分頁
+    # 取得所有工作表名稱，自動篩選出「題庫_」與「名單_」分頁
     all_ws_titles = [ws.title for ws in sh.worksheets()]
     bank_sheets = [t for t in all_ws_titles if "題庫" in t]
+    roster_sheets = [t for t in all_ws_titles if t.startswith("名單_") or t.startswith("名單-")]
+    
     if not bank_sheets:
-        bank_sheets = [t for t in all_ws_titles if t not in SYSTEM_SHEETS]
+        bank_sheets = [
+            t for t in all_ws_titles
+            if t not in SYSTEM_SHEETS and t not in roster_sheets
+        ]
     
     # 讀取考場設定
     ws_cfg = sh.worksheet("考場設定")
     cfg_records = ws_cfg.get_all_records()
     cfg = {str(row["參數"]).strip(): str(row["設定值"]).strip() for row in cfg_records if row.get("參數")}
     
+    # 從所有「名單_班級名稱」分頁自動提取班級清單
+    class_list = []
+    class_to_sheet = {}
+    for rs in roster_sheets:
+        c_name = rs.replace("名單_", "", 1).replace("名單-", "", 1).strip()
+        if c_name:
+            class_list.append(c_name)
+            class_to_sheet[c_name] = rs
+
+    # 讀取目前指定班級的學生名單
+    current_class = cfg.get("班級名稱", class_list[0] if class_list else "未指定班級")
+    current_class_roster = {}
+    if current_class in class_to_sheet:
+        ws_roster = sh.worksheet(class_to_sheet[current_class])
+        raw_roster = ws_roster.get_all_records()
+        for r in raw_roster:
+            s_id = str(r.get("學號", "")).strip().upper()
+            s_name = str(r.get("姓名", "")).strip()
+            if s_id and s_name:
+                current_class_roster[s_id] = s_name
+
     # 決定要讀取哪個題庫分頁
     default_bank = bank_sheets[0] if bank_sheets else "題庫_Unit 1"
     target_sheet = cfg.get("目前題庫分頁", default_bank)
@@ -104,7 +130,7 @@ def load_exam_data():
             "sentence": sentence,
             "blanks": blank_groups
         })
-    return cfg, questions, bank_sheets, target_sheet
+    return cfg, questions, bank_sheets, target_sheet, current_class_roster, class_list
 
 def update_exam_settings_batch(updates_dict):
     """批次更新考場設定；若參數列不存在則自動新增於最下方"""
@@ -119,10 +145,62 @@ def update_exam_settings_batch(updates_dict):
         else:
             ws_cfg.append_row([param_name, str(new_value), "由老師後台自動建立"], value_input_option="USER_ENTERED")
 
-def save_result_to_sheet(row_data):
+def lock_student_seat(class_name, exam_title, student_id, student_name):
+    """入場即鎖定學號：檢查是否已有作答中或已交卷紀錄；若無則立即寫入佔位紀錄"""
     client = get_gsheet_client()
     sh = client.open(SHEET_NAME)
     ws_res = sh.worksheet("成績紀錄")
+    existing = ws_res.get_all_records()
+    
+    for r in existing:
+        r_id = str(r.get("學號", "")).strip().upper()
+        r_exam = str(r.get("測驗名稱", "")).strip()
+        r_class = str(r.get("班級", class_name)).strip()
+        if r_id == student_id and r_exam == exam_title and r_class == class_name:
+            status_txt = str(r.get("作答狀態", "")).strip()
+            if "作答中" in status_txt:
+                return False, "❌ 此學號目前正在另一台裝置作答中！同一時段不可重複登入使用。"
+            else:
+                return False, "❌ 系統紀錄顯示此學號已完成本次測驗，不可重複作答！"
+
+    tw_tz = timezone(timedelta(hours=8))
+    now_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    lock_row = [
+        now_str,
+        class_name,
+        exam_title,
+        student_id,
+        student_name,
+        0,
+        "⏳ 作答中（已鎖定學號）",
+        "尚未交卷"
+    ]
+    ws_res.append_row(lock_row, value_input_option="USER_ENTERED")
+    return True, "OK"
+
+def save_or_update_result_to_sheet(row_data):
+    """交卷時優先覆蓋原本「作答中」的佔位列；若找不到則新增一列"""
+    client = get_gsheet_client()
+    sh = client.open(SHEET_NAME)
+    ws_res = sh.worksheet("成績紀錄")
+    all_values = ws_res.get_all_values()
+    
+    target_class = str(row_data[1]).strip()
+    target_exam = str(row_data[2]).strip()
+    target_id = str(row_data[3]).strip().upper()
+
+    # 從最下方往上尋找該生「作答中」的那一列並直接覆蓋更新
+    for idx in range(len(all_values) - 1, 0, -1):
+        row = all_values[idx]
+        if len(row) >= 7:
+            if (str(row[1]).strip() == target_class and
+                str(row[2]).strip() == target_exam and
+                str(row[3]).strip().upper() == target_id and
+                "作答中" in str(row[6])):
+                row_num = idx + 1
+                ws_res.update(f"A{row_num}:H{row_num}", [row_data], value_input_option="USER_ENTERED")
+                return
+
     ws_res.append_row(row_data, value_input_option="USER_ENTERED")
 
 def load_results_df():
@@ -153,13 +231,13 @@ if "student_wrong_ids" not in st.session_state:
     st.session_state.student_wrong_ids = ""
 
 try:
-    cfg, all_questions, bank_sheets, current_bank = load_exam_data()
+    cfg, all_questions, bank_sheets, current_bank, current_class_roster, class_list = load_exam_data()
 except Exception as e:
     st.error(f"⚠️ 無法讀取測驗資料庫，請確認「考場設定」與題庫分頁格式是否正確。錯誤訊息：{e}")
     st.stop()
 
 exam_status = cfg.get("測驗狀態", "已關閉")
-class_name = cfg.get("班級名稱", "未指定班級")
+class_name = cfg.get("班級名稱", class_list[0] if class_list else "未指定班級")
 exam_title = cfg.get("測驗名稱", "線上單字測驗")
 time_limit_sec = int(float(cfg.get("作答總秒數", 300)))
 grace_sec = float(cfg.get("允許切屏寬限秒數", 1.5))
@@ -194,7 +272,8 @@ if is_admin_mode:
     top_c1, top_c2, top_c3 = st.columns([2, 2, 1])
     with top_c1:
         st.markdown(f"**目前測驗：** `{exam_title}`")
-        st.markdown(f"**班級 / 題庫：** `{class_name}` ｜ `{current_bank}`")
+        roster_badge = f"（已連動 `名單_{class_name}` 共 {len(current_class_roster)} 人）" if current_class_roster else "（無名單限制）"
+        st.markdown(f"**班級 / 題庫：** `{class_name}` {roster_badge} ｜ `{current_bank}`")
         st.markdown(f"**配分規則：** `{len(all_questions)} 題 × {format_num(points_per_q)} 分 = 滿分 {full_score} 分`")
     with top_c2:
         if exam_status == "開放中":
@@ -215,8 +294,8 @@ if is_admin_mode:
             st.query_params.clear()
             st.rerun()
 
-    # 考場單元、測驗名稱與每題配分切換器
-    with st.expander("⚙️ 考場單元、配分與測驗設定切換器", expanded=False):
+    # 考場單元、班級下拉選單、測驗名稱與每題配分切換器
+    with st.expander("⚙️ 考場班級、單元、配分與測驗設定切換器", expanded=False):
         with st.form("exam_switcher_form"):
             sw_c1, sw_c2 = st.columns(2)
             with sw_c1:
@@ -226,7 +305,19 @@ if is_admin_mode:
                     options=bank_sheets,
                     index=curr_idx
                 )
-                new_class_name = st.text_input("🏫 班級名稱", value=class_name)
+                if class_list:
+                    class_options = list(class_list)
+                    if class_name and class_name not in class_options:
+                        class_options.insert(0, class_name)
+                    c_idx = class_options.index(class_name) if class_name in class_options else 0
+                    new_class_name = st.selectbox(
+                        "🏫 選擇考試班級（自動讀取對應「名單_班級」分頁）",
+                        options=class_options,
+                        index=c_idx
+                    )
+                else:
+                    new_class_name = st.text_input("🏫 班級名稱（建立「名單_班級名稱」分頁可啟用下拉選單）", value=class_name)
+
                 new_points_per_q = st.number_input(
                     "🎯 每題配分（單題分數，支援小數如 2.5）",
                     min_value=0.5,
@@ -243,7 +334,7 @@ if is_admin_mode:
                     value=time_limit_sec,
                     step=30
                 )
-                st.info(f"💡 目前題庫共 **{len(all_questions)} 題**；若維持目前題數，滿分將為 **{format_num(len(all_questions) * new_points_per_q)} 分**。")
+                st.info(f"💡 目前題庫共 **{len(all_questions)} 題**；滿分為 **{format_num(len(all_questions) * new_points_per_q)} 分**。")
 
             save_cfg_btn = st.form_submit_button("💾 儲存設定並立即套用", type="primary", use_container_width=True)
             if save_cfg_btn:
@@ -254,7 +345,7 @@ if is_admin_mode:
                     "作答總秒數": int(new_time_limit),
                     "每題配分": format_num(new_points_per_q)
                 })
-                st.success("✅ 已成功更新考場設定與配分！")
+                st.success("✅ 已成功更新考場設定、班級與配分！")
                 st.rerun()
 
     st.divider()
@@ -287,21 +378,27 @@ if is_admin_mode:
     # 即時成績與違規統計儀表板
     df_res = load_results_df()
     if not df_res.empty and "測驗名稱" in df_res.columns:
-        df_curr = df_res[df_res["測驗名稱"].astype(str).str.strip() == exam_title].copy()
+        df_curr = df_res[
+            (df_res["測驗名稱"].astype(str).str.strip() == exam_title) &
+            (df_res["班級"].astype(str).str.strip() == class_name)
+        ].copy() if "班級" in df_res.columns else df_res[df_res["測驗名稱"].astype(str).str.strip() == exam_title].copy()
     else:
         df_curr = pd.DataFrame()
 
-    total_sub = len(df_curr)
-    cheated_df = df_curr[df_curr["作答狀態"].astype(str).str.contains("違規")] if total_sub > 0 else pd.DataFrame()
+    total_entry = len(df_curr)
+    in_progress_count = len(df_curr[df_curr["作答狀態"].astype(str).str.contains("作答中")]) if total_entry > 0 else 0
+    submitted_df = df_curr[~df_curr["作答狀態"].astype(str).str.contains("作答中")] if total_entry > 0 else pd.DataFrame()
+    total_sub = len(submitted_df)
+    cheated_df = submitted_df[submitted_df["作答狀態"].astype(str).str.contains("違規")] if total_sub > 0 else pd.DataFrame()
     cheated_count = len(cheated_df)
-    normal_count = total_sub - cheated_count
-    avg_score = round(pd.to_numeric(df_curr["總分"], errors="coerce").mean(), 1) if total_sub > 0 else 0
+    avg_score = round(pd.to_numeric(submitted_df["總分"], errors="coerce").mean(), 1) if total_sub > 0 else 0
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("已交卷總人數", f"{total_sub} 人")
-    m2.metric("正常交卷", f"{normal_count} 人")
+    roster_total_str = f" / {len(current_class_roster)} 人" if current_class_roster else " 人"
+    m1.metric("已交卷人數", f"{total_sub}{roster_total_str}")
+    m2.metric("目前作答中", f"{in_progress_count} 人")
     m3.metric("⚠️ 切屏違規", f"{cheated_count} 人")
-    m4.metric("目前平均分", f"{avg_score} 分")
+    m4.metric("已交卷平均分", f"{avg_score} 分")
 
     if cheated_count > 0:
         st.error(f"🚨 **即時違規警示：** 偵測到 **{cheated_count}** 位學生於作答中切換畫面並已強制鎖卷！")
@@ -311,15 +408,15 @@ if is_admin_mode:
             hide_index=True
         )
 
-    st.subheader("📋 即時交卷名單（最新交卷排在最上方）")
-    if total_sub > 0:
+    st.subheader("📋 考場即時動態與交卷名單（最新狀態排在最上方）")
+    if total_entry > 0:
         st.dataframe(
             df_curr.iloc[::-1][["交卷時間", "學號", "姓名", "總分", "作答狀態", "錯題明細"]],
             use_container_width=True,
             hide_index=True
         )
     else:
-        st.info("目前尚無學生交卷，學生送出後點擊上方「🔄 刷新」即可即時查看。")
+        st.info("目前尚無學生入場或交卷，點擊上方「🔄 刷新」即可即時查看。")
 
     st.stop()
 
@@ -376,7 +473,7 @@ def grade_and_submit(reason="正常交卷"):
     ]
 
     try:
-        save_result_to_sheet(row_to_save)
+        save_or_update_result_to_sheet(row_to_save)
     except Exception as e:
         st.error(f"成績寫入失敗，請立刻舉手向老師反映並保留此畫面截圖：{e}")
 
@@ -385,7 +482,7 @@ def grade_and_submit(reason="正常交卷"):
     st.session_state.submit_reason = reason
     st.session_state.stage = "submitted"
 
-# ================= 階段 1：登入與規則確認 =================
+# ================= 階段 1：登入與規則確認（輸入學號自動帶出姓名＋入場即鎖定） =================
 if st.session_state.stage == "login":
     st.title(f"📝 {exam_title}")
     st.caption(f"班級：{class_name} ｜ 共 {len(all_questions)} 題（每題 {format_num(points_per_q)} 分，滿分 {full_score} 分）｜ 限時：{time_limit_sec // 60} 分 {time_limit_sec % 60} 秒")
@@ -407,34 +504,47 @@ if st.session_state.stage == "login":
         f"3. 系統偵測離開考試畫面超過 **{grace_sec} 秒**，將直接判定違規並**強制自動交卷鎖定**！"
     )
 
-    with st.form("login_form"):
-        s_id = st.text_input("學號（請輸入完整學號）", placeholder="例如：U11301001")
-        s_name = st.text_input("中文姓名", placeholder="例如：王小明")
-        submitted = st.form_submit_button("🚀 我已了解規則，開始作答", use_container_width=True, type="primary")
+    # 即時互動輸入學號（不包在 st.form 內，輸入完按 Enter 或點空白處即自動跳出姓名）
+    s_id = st.text_input(
+        "學號（請輸入完整學號，輸入後系統將自動核對姓名）",
+        placeholder="例如：U11301001"
+    )
+    clean_id = s_id.strip().upper()
+    matched_name = ""
+    can_start = False
 
-        if submitted:
-            if not s_id.strip() or not s_name.strip():
-                st.warning("⚠️ 請確實填寫學號與姓名！")
+    if current_class_roster:
+        if clean_id:
+            if clean_id in current_class_roster:
+                matched_name = current_class_roster[clean_id]
+                st.text_input("考生姓名（系統自動帶出，請確認是否為本人）", value=matched_name, disabled=True)
+                st.success(f"✅ 已核對本班名單：**{clean_id} {matched_name}**（每位學號僅限登入一次，不可重複或代考）")
+                can_start = True
             else:
-                client = get_gsheet_client()
-                ws_res = client.open(SHEET_NAME).worksheet("成績紀錄")
-                existing = ws_res.get_all_records()
-                already_taken = any(
-                    str(r.get("學號", "")).strip().upper() == s_id.strip().upper()
-                    and str(r.get("測驗名稱", "")).strip() == exam_title
-                    for r in existing
-                )
-                if already_taken:
-                    st.error("❌ 系統紀錄顯示此學號已完成本次測驗，不可重複作答！若有疑問請舉手向老師反映。")
-                else:
-                    qs = list(all_questions)
-                    random.shuffle(qs)
-                    st.session_state.student_id = s_id.strip().upper()
-                    st.session_state.student_name = s_name.strip()
-                    st.session_state.shuffled_questions = qs
-                    st.session_state.start_timestamp = time.time()
-                    st.session_state.stage = "exam"
-                    st.rerun()
+                st.text_input("考生姓名", value="查無此學號", disabled=True)
+                st.error(f"❌ 班級「**{class_name}**」名單中查無學號 `{clean_id}`，請確認學號是否輸入錯誤或是否選錯班級！")
+        else:
+            st.text_input("考生姓名", value="（請先於上方輸入學號）", disabled=True)
+    else:
+        # 若該班級尚未建立「名單_班級名稱」分頁，保留手動輸入姓名備援模式
+        s_name_manual = st.text_input("中文姓名", placeholder="例如：王小明")
+        matched_name = s_name_manual.strip()
+        can_start = bool(clean_id and matched_name)
+
+    if st.button("🚀 我已確認身分並了解規則，開始作答", use_container_width=True, type="primary", disabled=not can_start):
+        with st.spinner("正在核對入場資格並鎖定考卷..."):
+            locked_ok, lock_msg = lock_student_seat(class_name, exam_title, clean_id, matched_name)
+        if not locked_ok:
+            st.error(lock_msg)
+        else:
+            qs = list(all_questions)
+            random.shuffle(qs)
+            st.session_state.student_id = clean_id
+            st.session_state.student_name = matched_name
+            st.session_state.shuffled_questions = qs
+            st.session_state.start_timestamp = time.time()
+            st.session_state.stage = "exam"
+            st.rerun()
 
     st.divider()
     if st.button("🔧 老師監測入口"):
@@ -531,14 +641,12 @@ elif st.session_state.stage == "exam":
     function fireViolationSubmit() {{
         if (violated) return;
         violated = true;
-        // 顯示即時紅色警告遮罩，讓學生切回來的瞬間立刻看到警語
         const banner = document.getElementById('timer-box');
         if (banner) {{
             banner.style.background = '#dc3545';
             banner.style.color = '#ffffff';
             banner.innerText = '🚨 偵測到離開測驗畫面違規！正在強制自動交卷...';
         }}
-        // 直接點擊隱藏的 Streamlit 原生違規交卷按鈕
         const buttons = parentDoc.querySelectorAll('button');
         let clicked = false;
         buttons.forEach(b => {{
@@ -547,7 +655,6 @@ elif st.session_state.stage == "exam":
                 clicked = true;
             }}
         }});
-        // 備援：若找不到隱藏按鈕，改點正常交卷按鈕
         if (!clicked) {{
             buttons.forEach(b => {{
                 if (b.innerText.includes('確認交卷')) b.click();
@@ -572,7 +679,6 @@ elif st.session_state.stage == "exam":
         }}
     }}
 
-    // 每 300 毫秒主動巡檢一次狀態與時間差（只要手機切回螢幕或還沒凍結就會立刻抓到）
     setInterval(function() {{
         if (parentDoc.hidden || !parentDoc.hasFocus()) {{
             markLeft();
@@ -604,7 +710,7 @@ elif st.session_state.stage == "exam":
         }}
     }});
 
-    // 6. 倒數計時器（同樣改用絕對時間差，避免手機鎖屏後時間不準）
+    // 6. 倒數計時器
     const endTime = Date.now() + ({remaining} * 1000);
     const cdEl = document.getElementById('countdown');
     const timerInterval = setInterval(function() {{
