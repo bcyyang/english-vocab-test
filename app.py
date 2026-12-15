@@ -58,6 +58,8 @@ def format_num(val):
     f_val = round(float(val), 2)
     return int(f_val) if f_val.is_integer() else f_val
 
+# 快取 15 秒：全班 60 人同時登入與打字也只會共用同一份快取，徹底避免 Google Sheets API 429 超限
+@st.cache_data(ttl=15, show_spinner=False)
 def load_exam_data():
     client = get_gsheet_client()
     sh = client.open(SHEET_NAME)
@@ -131,62 +133,82 @@ def update_exam_settings_batch(updates_dict):
             ws_cfg.update_cell(cell.row, cell.col + 1, str(new_value))
         else:
             ws_cfg.append_row([param_name, str(new_value), "由老師後台自動建立"], value_input_option="USER_ENTERED")
+    # 老師更新設定後立即清除快取，讓最新設定馬上生效
+    load_exam_data.clear()
 
 def lock_student_seat(class_name, exam_title, student_id, student_name):
-    client = get_gsheet_client()
-    sh = client.open(SHEET_NAME)
-    ws_res = sh.worksheet("成績紀錄")
-    existing = ws_res.get_all_records()
-    
-    for r in existing:
-        r_id = str(r.get("學號", "")).strip().upper()
-        r_exam = str(r.get("測驗名稱", "")).strip()
-        r_class = str(r.get("班級", class_name)).strip()
-        if r_id == student_id and r_exam == exam_title and r_class == class_name:
-            status_txt = str(r.get("作答狀態", "")).strip()
-            if "作答中" in status_txt:
-                return False, "❌ 此學號目前正在另一台裝置作答中！同一時段不可重複登入使用。"
-            else:
-                return False, "❌ 系統紀錄顯示此學號已完成本次測驗，不可重複作答！"
+    """入場即鎖定學號：遇到短暫 API 流量尖峰會自動重試，確保學生順利入場"""
+    for attempt in range(3):
+        try:
+            client = get_gsheet_client()
+            sh = client.open(SHEET_NAME)
+            ws_res = sh.worksheet("成績紀錄")
+            existing = ws_res.get_all_records()
+            
+            for r in existing:
+                r_id = str(r.get("學號", "")).strip().upper()
+                r_exam = str(r.get("測驗名稱", "")).strip()
+                r_class = str(r.get("班級", class_name)).strip()
+                if r_id == student_id and r_exam == exam_title and r_class == class_name:
+                    status_txt = str(r.get("作答狀態", "")).strip()
+                    if "作答中" in status_txt:
+                        return False, "❌ 此學號目前正在另一台裝置作答中！同一時段不可重複登入使用。"
+                    else:
+                        return False, "❌ 系統紀錄顯示此學號已完成本次測驗，不可重複作答！"
 
-    tw_tz = timezone(timedelta(hours=8))
-    now_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
-    lock_row = [
-        now_str,
-        class_name,
-        exam_title,
-        student_id,
-        student_name,
-        0,
-        "⏳ 作答中（已鎖定學號）",
-        "尚未交卷"
-    ]
-    ws_res.append_row(lock_row, value_input_option="USER_ENTERED")
-    return True, "OK"
+            tw_tz = timezone(timedelta(hours=8))
+            now_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+            lock_row = [
+                now_str,
+                class_name,
+                exam_title,
+                student_id,
+                student_name,
+                0,
+                "⏳ 作答中（已鎖定學號）",
+                "尚未交卷"
+            ]
+            ws_res.append_row(lock_row, value_input_option="USER_ENTERED")
+            return True, "OK"
+        except Exception as e:
+            if "429" in str(e) and attempt < 2:
+                time.sleep(1.5 + random.uniform(0.2, 1.0))
+                continue
+            raise e
 
 def save_or_update_result_to_sheet(row_data):
-    client = get_gsheet_client()
-    sh = client.open(SHEET_NAME)
-    ws_res = sh.worksheet("成績紀錄")
-    all_values = ws_res.get_all_values()
-    
-    target_class = str(row_data[1]).strip()
-    target_exam = str(row_data[2]).strip()
-    target_id = str(row_data[3]).strip().upper()
+    """交卷寫入：遇 429 流量尖峰自動重試 3 次，保證成績不遺失"""
+    for attempt in range(3):
+        try:
+            client = get_gsheet_client()
+            sh = client.open(SHEET_NAME)
+            ws_res = sh.worksheet("成績紀錄")
+            all_values = ws_res.get_all_values()
+            
+            target_class = str(row_data[1]).strip()
+            target_exam = str(row_data[2]).strip()
+            target_id = str(row_data[3]).strip().upper()
 
-    for idx in range(len(all_values) - 1, 0, -1):
-        row = all_values[idx]
-        if len(row) >= 7:
-            if (str(row[1]).strip() == target_class and
-                str(row[2]).strip() == target_exam and
-                str(row[3]).strip().upper() == target_id and
-                "作答中" in str(row[6])):
-                row_num = idx + 1
-                ws_res.update(f"A{row_num}:H{row_num}", [row_data], value_input_option="USER_ENTERED")
-                return
+            for idx in range(len(all_values) - 1, 0, -1):
+                row = all_values[idx]
+                if len(row) >= 7:
+                    if (str(row[1]).strip() == target_class and
+                        str(row[2]).strip() == target_exam and
+                        str(row[3]).strip().upper() == target_id and
+                        "作答中" in str(row[6])):
+                        row_num = idx + 1
+                        ws_res.update(f"A{row_num}:H{row_num}", [row_data], value_input_option="USER_ENTERED")
+                        return
 
-    ws_res.append_row(row_data, value_input_option="USER_ENTERED")
+            ws_res.append_row(row_data, value_input_option="USER_ENTERED")
+            return
+        except Exception as e:
+            if "429" in str(e) and attempt < 2:
+                time.sleep(1.5 + random.uniform(0.2, 1.0))
+                continue
+            raise e
 
+@st.cache_data(ttl=5, show_spinner=False)
 def load_results_df():
     client = get_gsheet_client()
     sh = client.open(SHEET_NAME)
@@ -213,26 +235,46 @@ if "final_score" not in st.session_state:
     st.session_state.final_score = 0
 if "student_wrong_ids" not in st.session_state:
     st.session_state.student_wrong_ids = ""
+if "locked_exam_meta" not in st.session_state:
+    st.session_state.locked_exam_meta = None
 
-try:
-    cfg, all_questions, bank_sheets, current_bank, current_class_roster, class_list = load_exam_data()
-except Exception as e:
-    st.error(f"⚠️ 無法讀取測驗資料庫，請確認「考場設定」與題庫分頁格式是否正確。錯誤訊息：{e}")
-    st.stop()
+is_admin_mode = st.query_params.get("admin") == "1" or st.session_state.admin_auth
 
-exam_status = cfg.get("測驗狀態", "已關閉")
-class_name = cfg.get("班級名稱", class_list[0] if class_list else "未指定班級")
-exam_title = cfg.get("測驗名稱", "線上單字測驗")
-time_limit_sec = int(float(cfg.get("作答總秒數", 300)))
-grace_sec = float(cfg.get("允許切屏寬限秒數", 1.5))
-points_per_q = float(cfg.get("每題配分", 5))
-full_score = format_num(len(all_questions) * points_per_q)
+# 學生一旦進入作答或已交卷階段，直接從個人 session 讀取考場參數，完全零 API 讀取！
+if not is_admin_mode and st.session_state.stage in ("exam", "submitted") and st.session_state.locked_exam_meta:
+    meta = st.session_state.locked_exam_meta
+    exam_status = "開放中"
+    class_name = meta["class_name"]
+    exam_title = meta["exam_title"]
+    time_limit_sec = meta["time_limit_sec"]
+    grace_sec = meta["grace_sec"]
+    points_per_q = meta["points_per_q"]
+    full_score = meta["full_score"]
+    all_questions = st.session_state.shuffled_questions
+    bank_sheets, current_bank, current_class_roster, class_list = [], "", {}, []
+else:
+    try:
+        cfg, all_questions, bank_sheets, current_bank, current_class_roster, class_list = load_exam_data()
+    except Exception as e:
+        st.warning("⏳ 目前連線人數較多，系統正在自動重試讀取考場資料，請稍候 2 秒...")
+        time.sleep(2)
+        try:
+            cfg, all_questions, bank_sheets, current_bank, current_class_roster, class_list = load_exam_data()
+        except Exception as e2:
+            st.error(f"⚠️ 無法讀取測驗資料庫，請稍後重新整理頁面。錯誤訊息：{e2}")
+            st.stop()
+
+    exam_status = cfg.get("測驗狀態", "已關閉")
+    class_name = cfg.get("班級名稱", class_list[0] if class_list else "未指定班級")
+    exam_title = cfg.get("測驗名稱", "線上單字測驗")
+    time_limit_sec = int(float(cfg.get("作答總秒數", 300)))
+    grace_sec = float(cfg.get("允許切屏寬限秒數", 1.5))
+    points_per_q = float(cfg.get("每題配分", 5))
+    full_score = format_num(len(all_questions) * points_per_q)
 
 # =====================================================================
 # 🖥️ 老師即時監測後台模式（網址加上 ?admin=1 或點選下方入口進入）
 # =====================================================================
-is_admin_mode = st.query_params.get("admin") == "1" or st.session_state.admin_auth
-
 if is_admin_mode:
     st.title("🖥️ 老師考場即時監測看板")
 
@@ -271,6 +313,7 @@ if is_admin_mode:
                 st.rerun()
     with top_c3:
         if st.button("🔄 刷新", use_container_width=True):
+            load_results_df.clear()
             st.rerun()
         if st.button("🚪 登出", use_container_width=True):
             st.session_state.admin_auth = False
@@ -469,6 +512,7 @@ if st.session_state.stage == "login":
     if exam_status != "開放中":
         st.warning("🔒 目前測驗尚未開放（或已結束），請聽從老師指示再重新整理頁面。")
         if st.button("🔄 重新整理狀態"):
+            load_exam_data.clear()
             st.rerun()
         st.divider()
         if st.button("🔧 老師監測入口"):
@@ -546,7 +590,10 @@ if st.session_state.stage == "login":
 
     if start_clicked and can_start:
         with st.spinner("正在核對入場資格並鎖定考卷..."):
-            locked_ok, lock_msg = lock_student_seat(class_name, exam_title, clean_id, matched_name)
+            try:
+                locked_ok, lock_msg = lock_student_seat(class_name, exam_title, clean_id, matched_name)
+            except Exception as e:
+                locked_ok, lock_msg = False, f"⚠️ 連線人數較多，請再按一次「進入全螢幕開始作答」。（{e}）"
         if not locked_ok:
             components.html("""
             <script>
@@ -563,6 +610,15 @@ if st.session_state.stage == "login":
             st.session_state.student_name = matched_name
             st.session_state.shuffled_questions = qs
             st.session_state.start_timestamp = time.time()
+            # 將考場設定鎖定在學生個人 session 中，作答全程不再讀取 Google Sheet
+            st.session_state.locked_exam_meta = {
+                "class_name": class_name,
+                "exam_title": exam_title,
+                "time_limit_sec": time_limit_sec,
+                "grace_sec": grace_sec,
+                "points_per_q": points_per_q,
+                "full_score": full_score
+            }
             st.session_state.stage = "exam"
             st.rerun()
 
@@ -599,7 +655,6 @@ elif st.session_state.stage == "exam":
     const parentWin = window.parent;
     const GRACE_MS = {grace_ms};
     const EXAM_LOADED_AT = Date.now();
-    // 剛進入全螢幕前 4 秒為手機系統「如要退出全螢幕...」提示條動畫緩衝期，避免誤判焦點遺失
     const WARMUP_MS = 4000;
 
     // 將 VIOLATION_AUTO_SUBMIT 按鈕移出畫面可視區（維持可被 JS 點擊）
@@ -709,7 +764,6 @@ elif st.session_state.stage == "exam":
     }}
 
     function markLeft(force) {{
-        // 緩衝期內忽略系統全螢幕提示條造成的短暫 blur / hasFocus 變化（但真正隱藏分頁仍照抓）
         if (!force && isWarmingUp()) return;
         if (!leftAt) {{
             leftAt = Date.now();
