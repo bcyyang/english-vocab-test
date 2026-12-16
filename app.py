@@ -164,9 +164,9 @@ def lock_student_seat(class_name, exam_title, student_id, student_name):
                 if r_id == student_id and r_exam == exam_title and r_class == class_name:
                     status_txt = str(r.get("作答狀態", "")).strip()
                     if "作答中" in status_txt:
-                        return False, "❌ 此學號目前正在另一台裝置作答中！同一時段不可重複登入使用。"
+                        return False, "❌ 此學號目前正在另一台裝置作答中！同一時段不可重複登入使用（若為誤退重考，請先請老師在後台退回您的紀錄）。"
                     else:
-                        return False, "❌ 系統紀錄顯示此學號已完成本次測驗，不可重複作答！"
+                        return False, "❌ 系統紀錄顯示此學號已完成本次測驗，不可重複作答！（若為誤觸交卷，請向老師申請退回重考）"
 
             tw_tz = timezone(timedelta(hours=8))
             now_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
@@ -188,6 +188,26 @@ def lock_student_seat(class_name, exam_title, student_id, student_name):
                 time.sleep(1.5 + random.uniform(0.2, 1.0))
                 continue
             raise e
+
+def update_in_progress_warning(class_name, exam_title, student_id, warn_count):
+    """更新「作答中」學生的違規警告次數，讓老師監測看板即時掌握誰被警告過"""
+    try:
+        client = get_gsheet_client()
+        sh = client.open(SHEET_NAME)
+        ws_res = sh.worksheet("成績紀錄")
+        all_values = ws_res.get_all_values()
+        for idx in range(len(all_values) - 1, 0, -1):
+            row = all_values[idx]
+            if len(row) >= 7:
+                if (str(row[1]).strip() == class_name and
+                    str(row[2]).strip() == exam_title and
+                    str(row[3]).strip().upper() == student_id.upper() and
+                    "作答中" in str(row[6])):
+                    ws_res.update_cell(idx + 1, 7, f"⏳ 作答中（⚠️ 已切屏警告 {warn_count}/2 次）")
+                    load_results_df.clear()
+                    break
+    except Exception:
+        pass
 
 def get_class_summary_worksheet(sh, class_name, create_if_missing=False):
     """專屬尋找「總成績_<班級名稱>」分頁（絕不寫入共用總成績表）"""
@@ -337,6 +357,55 @@ def sync_all_exam_scores_to_summary(class_name, exam_title, roster_dict):
 
     return len(score_map), ws_sum.title
 
+def reset_single_student_record(class_name, exam_title, target_student_id):
+    """退回單一學生紀錄：移除該生在「成績紀錄」的本場作答/交卷紀錄，並清空「總成績_<班級>」該格分數，允許重新入場重考"""
+    client = get_gsheet_client()
+    sh = client.open(SHEET_NAME)
+    ws_res = sh.worksheet("成績紀錄")
+    ensure_results_headers(ws_res)
+    all_vals = ws_res.get_all_values()
+    if len(all_vals) <= 1:
+        return 0
+
+    clean_target_id = target_student_id.strip().upper()
+    header = all_vals[0]
+    kept_rows = [header]
+    deleted_count = 0
+
+    for row in all_vals[1:]:
+        r_class = str(row[1]).strip() if len(row) > 1 else ""
+        r_exam = str(row[2]).strip() if len(row) > 2 else ""
+        r_id = str(row[3]).strip().upper() if len(row) > 3 else ""
+        if (r_class == class_name or r_class == "未指定班級") and r_exam == exam_title and r_id == clean_target_id:
+            deleted_count += 1
+        else:
+            kept_rows.append(row)
+
+    if deleted_count > 0:
+        ws_res.clear()
+        ws_res.update("A1", kept_rows, value_input_option="USER_ENTERED")
+        load_results_df.clear()
+
+        try:
+            ws_sum = get_class_summary_worksheet(sh, class_name, create_if_missing=False)
+            if ws_sum:
+                sum_vals = ws_sum.get_all_values()
+                if sum_vals:
+                    headers = [str(h).strip() for h in sum_vals[0]]
+                    id_col_idx = headers.index("學號") if "學號" in headers else (1 if "班級" in headers else 0)
+                    if exam_title in headers:
+                        exam_col_idx = headers.index(exam_title)
+                        for r_idx in range(1, len(sum_vals)):
+                            s_row = sum_vals[r_idx]
+                            s_id = str(s_row[id_col_idx]).strip().upper() if len(s_row) > id_col_idx else ""
+                            if s_id == clean_target_id:
+                                ws_sum.update_cell(r_idx + 1, exam_col_idx + 1, "")
+                                break
+        except Exception:
+            pass
+
+    return deleted_count
+
 def clear_current_exam_records(class_name, exam_title):
     """清理本班本場測驗在「成績紀錄」中的所有紀錄（不影響其他班級或其他測驗）"""
     client = get_gsheet_client()
@@ -457,7 +526,7 @@ def render_live_monitor_panel(exam_title, class_name, current_class_roster):
     m4.metric("已交卷平均分", f"{avg_score} 分")
 
     if cheated_count > 0:
-        st.error(f"🚨 **即時違規警示：** 偵測到 **{cheated_count}** 位學生於作答中切換畫面並已強制鎖卷！")
+        st.error(f"🚨 **即時違規警示：** 偵測到 **{cheated_count}** 位學生於作答中切換畫面累計達 3 次並已強制鎖卷！")
         st.dataframe(
             cheated_df[["交卷時間", "學號", "姓名", "總分", "作答狀態"]],
             use_container_width=True,
@@ -476,6 +545,66 @@ def render_live_monitor_panel(exam_title, class_name, current_class_roster):
         if not df_res.empty:
             with st.expander("🔍 檢視資料庫所有紀錄（排查班級或測驗名稱是否不同）", expanded=False):
                 st.dataframe(df_res.iloc[::-1].head(10), use_container_width=True, hide_index=True)
+
+@st.fragment(run_every="10s")
+def render_student_post_submit_panel(default_points_per_q):
+    """學生交卷後等待與正解對照區塊：每 10 秒由伺服器端原生檢查測驗是否已關閉（不依賴手機 JS 點擊）"""
+    try:
+        latest_cfg, _, _, _, _, _ = load_exam_data()
+        live_status = latest_cfg.get("測驗狀態", "開放中")
+    except Exception:
+        live_status = "開放中"
+
+    if live_status == "開放中":
+        tw_tz = timezone(timedelta(hours=8))
+        now_disp = datetime.now(tw_tz).strftime("%H:%M:%S")
+        st.info(
+            "🔒 **考試尚在進行中：** 為維護考場公平，目前暫不顯示題目與正確答案。\n\n"
+            f"🟢 系統每 10 秒自動偵測老師是否已關閉測驗（最後檢查：`{now_disp}`），老師結束測驗後畫面將自動顯示您的完整答題記錄與正解，無需手動重新整理。\n\n"
+            "💡 若為**不小心誤觸交卷**，請舉手向老師申請「退回紀錄」，退回後點下方「老師已退回，點此返回重考」即可。"
+        )
+        col_chk, col_retest = st.columns(2)
+        with col_chk:
+            if st.button("🔄 立即手動檢查是否已開放看正解", use_container_width=True):
+                load_exam_data.clear()
+                st.rerun(scope="fragment")
+        with col_retest:
+            if st.button("🔁 老師已退回，點此返回重考", use_container_width=True):
+                load_results_df.clear()
+                st.session_state.stage = "login"
+                st.session_state.shuffled_questions = []
+                st.session_state.start_timestamp = None
+                st.session_state.locked_exam_meta = None
+                st.session_state.student_review_records = []
+                st.rerun()
+    else:
+        st.subheader("📖 個人答題記錄與正確答案對照表")
+        st.caption("老師已結束本次測驗，以下為您剛才的作答內容與標準答案：")
+        records = st.session_state.get("student_review_records", [])
+        if records:
+            for rec in records:
+                pts_badge = f"（得 {rec.get('earned_points', 0)} / {rec.get('max_points', format_num(default_points_per_q))} 分）"
+                if rec["is_correct"]:
+                    st.markdown(
+                        f"✅ **第 {rec['num']} 題：** {rec['sentence']} {pts_badge}<br/>"
+                        f"<span style='color:#155724; margin-left:1.5em;'>你的作答：<b>{rec['user_ans']}</b>（全對）</span>",
+                        unsafe_allow_html=True
+                    )
+                elif rec.get("is_partial"):
+                    st.markdown(
+                        f"⚠️ **第 {rec['num']} 題：** {rec['sentence']} {pts_badge}<br/>"
+                        f"<span style='color:#856404; margin-left:1.5em;'>你的作答：<b>{rec['user_ans']}</b> ｜ 正確答案：<b style='color:#0c5460;'>{rec['correct_ans']}</b></span>",
+                        unsafe_allow_html=True
+                    )
+                else:
+                    st.markdown(
+                        f"❌ **第 {rec['num']} 題：** {rec['sentence']} {pts_badge}<br/>"
+                        f"<span style='color:#721c24; margin-left:1.5em;'>你的作答：<s>{rec['user_ans']}</s> ｜ 正確答案：<b style='color:#0c5460;'>{rec['correct_ans']}</b></span>",
+                        unsafe_allow_html=True
+                    )
+                st.divider()
+        else:
+            st.caption("（無詳細作答紀錄可顯示）")
 
 # ================= 狀態初始化 =================
 if "stage" not in st.session_state:
@@ -500,6 +629,8 @@ if "locked_exam_meta" not in st.session_state:
     st.session_state.locked_exam_meta = None
 if "student_review_records" not in st.session_state:
     st.session_state.student_review_records = []
+if "violation_warnings" not in st.session_state:
+    st.session_state.violation_warnings = 0
 
 is_admin_mode = st.query_params.get("admin") == "1" or st.session_state.admin_auth
 
@@ -601,10 +732,53 @@ if is_admin_mode:
                     synced_cnt, target_tab = sync_all_exam_scores_to_summary(class_name, exam_title, current_class_roster)
                 st.success(f"✅ 已成功同步 **{synced_cnt}** 筆「{exam_title}」成績至「**{target_tab}**」！")
     with tool_c2:
-        with st.expander("🧹 清理考場（重置本場作答紀錄）", expanded=False):
-            st.caption(f"僅清除「**{class_name} - {exam_title}**」在「成績紀錄」中的測試／作答紀錄，不影響其他班級或其他單元。")
-            confirm_clean = st.checkbox("我確認要清空本場測驗的所有作答與交卷紀錄", key="confirm_clean_chk")
-            if st.button("🗑️ 執行清理考場", use_container_width=True, disabled=not confirm_clean):
+        with st.expander("🔄 退回單一學生重考 / 清理考場", expanded=False):
+            st.markdown("**1️⃣ 退回單一學生紀錄（允許該生重新入場重考）**")
+            df_admin_res = load_results_df()
+            curr_student_options = {}
+            if not df_admin_res.empty and "測驗名稱" in df_admin_res.columns and "學號" in df_admin_res.columns:
+                df_admin_res["測驗名稱_clean"] = df_admin_res["測驗名稱"].astype(str).str.strip()
+                if "班級" in df_admin_res.columns:
+                    df_admin_res["班級_clean"] = df_admin_res["班級"].astype(str).str.strip()
+                    sub_admin = df_admin_res[
+                        (df_admin_res["測驗名稱_clean"] == exam_title.strip()) &
+                        ((df_admin_res["班級_clean"] == class_name.strip()) | (df_admin_res["班級_clean"] == "未指定班級"))
+                    ]
+                else:
+                    sub_admin = df_admin_res[df_admin_res["測驗名稱_clean"] == exam_title.strip()]
+
+                for _, r in sub_admin.iloc[::-1].iterrows():
+                    sid = str(r.get("學號", "")).strip().upper()
+                    snm = str(r.get("姓名", "")).strip()
+                    sst = str(r.get("作答狀態", "")).strip()
+                    ssc = r.get("總分", "")
+                    if sid and sid not in curr_student_options:
+                        curr_student_options[sid] = f"{sid} {snm}（{ssc}分｜{sst}）"
+
+            if curr_student_options:
+                selected_reset_sid = st.selectbox(
+                    "選擇要取消交卷／退回重考的學生",
+                    options=list(curr_student_options.keys()),
+                    format_func=lambda x: curr_student_options[x],
+                    key="reset_single_student_select"
+                )
+                if st.button("↩️ 取消該生交卷紀錄（允許重新入場重考）", type="primary", use_container_width=True):
+                    with st.spinner("正在退回該生紀錄..."):
+                        del_single = reset_single_student_record(class_name, exam_title, selected_reset_sid)
+                    if del_single > 0:
+                        st.success(f"✅ 已退回 **{curr_student_options[selected_reset_sid]}**！請通知該生重新掃碼或點「返回重考」即可作答。")
+                        time.sleep(1)
+                        st.rerun()
+                    else:
+                        st.warning("找不到該生紀錄，可能已經退回過了。")
+            else:
+                st.caption("目前本場測驗尚無學生作答或交卷紀錄可退回。")
+
+            st.divider()
+            st.markdown("**2️⃣ 清理整場考場（重置全班本場作答紀錄）**")
+            st.caption(f"僅清除「**{class_name} - {exam_title}**」在「成績紀錄」中的所有作答紀錄，不影響其他班級或其他單元。")
+            confirm_clean = st.checkbox("我確認要清空全班本場測驗的所有作答與交卷紀錄", key="confirm_clean_chk")
+            if st.button("🗑️ 執行清理整場考場", use_container_width=True, disabled=not confirm_clean):
                 with st.spinner("正在清理本場考場紀錄..."):
                     del_cnt = clear_current_exam_records(class_name, exam_title)
                 st.success(f"✅ 已清空 **{del_cnt}** 筆紀錄！所有學生可重新入場作答。")
@@ -666,7 +840,7 @@ if is_admin_mode:
 
     st.divider()
 
-    with st.expander("📱 展開教室大螢幕投影 QR Code（讓學生手機掃描入場）", expanded=(exam_status == "開放中")):
+    with st.expander("📱 展開教室大螢幕投影 QR Code 與學生考場網址（支援手機／筆電入場）", expanded=(exam_status == "開放中")):
         qr_col1, qr_col2 = st.columns([1, 2])
         with qr_col1:
             qr_html = """
@@ -685,8 +859,43 @@ if is_admin_mode:
                 f"- **班級：** {class_name}\n"
                 f"- **題數與配分：** 共 {len(all_questions)} 題，每題 {format_num(points_per_q)} 分（滿分 {full_score} 分；多格題按格數均分）\n"
                 f"- **作答限時：** {time_limit_sec // 60} 分 {time_limit_sec % 60} 秒\n"
-                f"- **防作弊規定：** 離開考試畫面或退出全螢幕超過 **{grace_sec} 秒** 系統將直接強制交卷鎖定！"
+                f"- **防作弊規定：** 離開考試畫面或退出全螢幕超過 **{grace_sec} 秒**，前 2 次跳出警告，**第 3 次直接強制交卷鎖定**！"
             )
+            url_copy_html = """
+            <div style="margin-top:8px; font-family:sans-serif;">
+                <div style="font-size:13px; color:#555; margin-bottom:4px; font-weight:bold;">🔗 學生考場專屬網址（可貼至 TronClass / 群組供筆電開啟）：</div>
+                <div style="display:flex; gap:6px; align-items:center;">
+                    <input id="student-url-box" type="text" readonly
+                        style="flex:1; padding:7px 10px; font-size:13px; border:1px solid #ccc; border-radius:6px; background:#f8f9fa; color:#212529;" />
+                    <button id="copy-url-btn" onclick="copyStudentUrl()"
+                        style="padding:7px 12px; font-size:13px; font-weight:bold; border:none; border-radius:6px; background:#0d6efd; color:#fff; cursor:pointer; white-space:nowrap;">
+                        📋 複製網址
+                    </button>
+                </div>
+            </div>
+            <script>
+                const cleanUrl = window.parent.location.origin + window.parent.location.pathname;
+                document.getElementById("student-url-box").value = cleanUrl;
+                function copyStudentUrl() {
+                    const box = document.getElementById("student-url-box");
+                    box.select();
+                    box.setSelectionRange(0, 99999);
+                    if (navigator.clipboard && navigator.clipboard.writeText) {
+                        navigator.clipboard.writeText(cleanUrl);
+                    } else {
+                        document.execCommand("copy");
+                    }
+                    const btn = document.getElementById("copy-url-btn");
+                    btn.innerText = "✅ 已複製！";
+                    btn.style.background = "#198754";
+                    setTimeout(() => {
+                        btn.innerText = "📋 複製網址";
+                        btn.style.background = "#0d6efd";
+                    }, 2000);
+                }
+            </script>
+            """
+            components.html(url_copy_html, height=74)
 
     st.divider()
 
@@ -757,6 +966,10 @@ def grade_and_submit(reason="正常交卷"):
     tw_tz = timezone(timedelta(hours=8))
     now_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
 
+    final_reason = reason
+    if "正常交卷" in reason and st.session_state.get("violation_warnings", 0) > 0:
+        final_reason = f"正常交卷（作答期間曾切屏警告 {st.session_state.violation_warnings}/2 次）"
+
     row_to_save = [
         now_str,
         class_name,
@@ -764,7 +977,7 @@ def grade_and_submit(reason="正常交卷"):
         st.session_state.student_id,
         st.session_state.student_name,
         score,
-        reason,
+        final_reason,
         teacher_wrong_str
     ]
 
@@ -776,7 +989,7 @@ def grade_and_submit(reason="正常交卷"):
     st.session_state.final_score = score
     st.session_state.student_wrong_ids = student_wrong_str
     st.session_state.student_review_records = review_records
-    st.session_state.submit_reason = reason
+    st.session_state.submit_reason = final_reason
     st.session_state.stage = "submitted"
 
 # ================= 階段 1：登入與規則確認 =================
@@ -797,9 +1010,9 @@ if st.session_state.stage == "login":
 
     st.error(
         "🚨 **考場提醒（請務必留意）：**\n"
-        "1. 作答時**請勿點擊任何彈出通知**；建議先從手機螢幕上方往下滑，開啟有 **「月亮圖示」的勿擾模式**（⚠️ 切勿開啟飛機圖示的飛航模式，以免斷網無法交卷）。\n"
-        "2. 點擊下方開始按鈕後將**直接進入全螢幕作答**，**嚴禁退出全螢幕、切換其他 App、切換分頁或使用分割畫面**。\n"
-        f"3. 系統偵測離開考試畫面或退出全螢幕超過 **{grace_sec} 秒**，將直接判定違規並**強制自動交卷鎖定**！"
+        "1. 作答時**請勿點擊任何彈出通知**；手機考生建議先開啟 **「月亮圖示」勿擾模式**（⚠️ 切勿開啟飛航模式，以免斷網無法交卷）；筆電考生請勿按 `Esc` 鍵。\n"
+        "2. 點擊下方開始按鈕後將**直接進入全螢幕作答**，**嚴禁退出全螢幕、切換其他 App／視窗、切換分頁，輸入框亦禁止貼上文字**。\n"
+        f"3. 系統偵測離開考試畫面或退出全螢幕超過 **{grace_sec} 秒**，**前 2 次將跳出警告提醒，第 3 次將直接判定違規並強制自動交卷鎖定**！"
     )
 
     s_id = st.text_input(
@@ -885,6 +1098,7 @@ if st.session_state.stage == "login":
             st.session_state.student_name = matched_name
             st.session_state.shuffled_questions = qs
             st.session_state.start_timestamp = time.time()
+            st.session_state.violation_warnings = 0
             st.session_state.locked_exam_meta = {
                 "class_name": class_name,
                 "exam_title": exam_title,
@@ -901,7 +1115,7 @@ if st.session_state.stage == "login":
         st.query_params["admin"] = "1"
         st.rerun()
 
-# ================= 階段 2：全螢幕作答 ＋ 防切屏 ＋ 防翻譯 ＋ 防長按複製 =================
+# ================= 階段 2：全螢幕作答 ＋ 防切屏（容許 2 次警告、第 3 次交卷） ＋ 防翻譯 ＋ 防貼上/拖曳 =================
 elif st.session_state.stage == "exam":
     elapsed = time.time() - st.session_state.start_timestamp
     remaining = max(0, int(time_limit_sec - elapsed))
@@ -912,14 +1126,31 @@ elif st.session_state.stage == "exam":
     st.subheader(f"✍️ {exam_title}")
     st.info(f"考生：**{st.session_state.student_id} {st.session_state.student_name}** ｜ 每題 **{format_num(points_per_q)} 分**（滿分 {full_score} 分；多格題按格數均分）")
 
-    if st.button("VIOLATION_AUTO_SUBMIT", key="hidden_violation_btn"):
-        grade_and_submit(reason="⚠️ 切屏或退出全螢幕違規強制交卷")
-        st.rerun()
+    # 顯示已累積的切屏違規警語（第 1 次與第 2 次皆顯示指定警語）
+    if st.session_state.violation_warnings in (1, 2):
+        st.error("⚠️ 警告：偵測到離開測驗畫面或退出全螢幕！")
+
+    # 隱藏觸發按鈕：前 2 次記錄警告並刷新警語，第 3 次直接強制交卷
+    if st.button("VIOLATION_TRIGGER", key="hidden_violation_btn"):
+        st.session_state.violation_warnings += 1
+        if st.session_state.violation_warnings >= 3:
+            grade_and_submit(reason="⚠️ 切屏或退出全螢幕違規強制交卷（累計 3 次）")
+            st.rerun()
+        else:
+            update_in_progress_warning(
+                class_name,
+                exam_title,
+                st.session_state.student_id,
+                st.session_state.violation_warnings
+            )
+            st.rerun()
 
     grace_ms = int(grace_sec * 1000)
+    current_warns = st.session_state.violation_warnings
     anti_cheat_js = f"""
     <div id="timer-box" style="background:#fff3cd; border:1px solid #ffeeba; padding:10px; border-radius:8px; text-align:center; font-family:sans-serif; font-weight:bold; color:#856404; font-size:16px;">
         ⏳ 剩餘作答時間：<span id="countdown">{remaining}</span> 秒
+        <span style="margin-left:8px; font-size:13px; color:#721c24;">（切屏警告：{current_warns}/2 次）</span>
         <button id="fs-btn" onclick="ensureFullScreen()" style="display:none; margin-left:10px; padding:4px 10px; font-size:13px; border-radius:5px; border:1px solid #856404; background:#fff; color:#856404; cursor:pointer;">
             ⛶ 恢復全螢幕
         </button>
@@ -929,11 +1160,12 @@ elif st.session_state.stage == "exam":
     const parentWin = window.parent;
     const GRACE_MS = {grace_ms};
     const EXAM_LOADED_AT = Date.now();
-    const WARMUP_MS = 4000;
+    const WARMUP_MS = 3500;
+    const CURRENT_WARNS = {current_warns};
 
     parentDoc.querySelectorAll('button').forEach(b => {{
         const txt = (b.textContent || b.innerText || '').trim();
-        if (txt.includes('VIOLATION_AUTO_SUBMIT')) {{
+        if (txt.includes('VIOLATION_TRIGGER')) {{
             const wrap = b.closest('div[data-testid="stButton"]') || b;
             wrap.style.position = 'fixed';
             wrap.style.left = '-9999px';
@@ -964,6 +1196,16 @@ elif st.session_state.stage == "exam":
         parentDoc.addEventListener('cut', function(e) {{
             if (e.target.tagName !== 'INPUT') e.preventDefault();
         }}, {{ passive: false }});
+        // 全面禁止在輸入框貼上（paste）與拖曳文字（drop）
+        parentDoc.addEventListener('paste', function(e) {{
+            e.preventDefault();
+        }}, {{ passive: false }});
+        parentDoc.addEventListener('drop', function(e) {{
+            e.preventDefault();
+        }}, {{ passive: false }});
+        parentDoc.addEventListener('dragover', function(e) {{
+            e.preventDefault();
+        }}, {{ passive: false }});
     }}
 
     let wasFullscreen = Boolean(parentDoc.fullscreenElement || parentDoc.webkitFullscreenElement);
@@ -985,7 +1227,7 @@ elif st.session_state.stage == "exam":
         document.getElementById('fs-btn').style.display = 'inline-block';
     }}
 
-    function disableAutocomplete() {{
+    function protectInputs() {{
         const inputs = parentDoc.querySelectorAll('input[type="text"]');
         inputs.forEach(inp => {{
             inp.setAttribute('autocomplete', 'off');
@@ -993,42 +1235,44 @@ elif st.session_state.stage == "exam":
             inp.setAttribute('autocapitalize', 'none');
             inp.setAttribute('spellcheck', 'false');
             inp.setAttribute('translate', 'no');
+            if (!inp.__noPasteHooked) {{
+                inp.__noPasteHooked = true;
+                inp.addEventListener('paste', function(e) {{ e.preventDefault(); }}, {{ passive: false }});
+                inp.addEventListener('drop', function(e) {{ e.preventDefault(); }}, {{ passive: false }});
+            }}
         }});
     }}
-    disableAutocomplete();
-    setInterval(disableAutocomplete, 1000);
+    protectInputs();
+    setInterval(protectInputs, 1000);
 
     let leftAt = null;
-    let violated = false;
+    let triggeredThisCycle = false;
 
     function isWarmingUp() {{
         return (Date.now() - EXAM_LOADED_AT) < WARMUP_MS;
     }}
 
-    function fireViolationSubmit() {{
-        if (violated) return;
-        violated = true;
+    function fireViolationEvent() {{
+        if (triggeredThisCycle) return;
+        triggeredThisCycle = true;
+        const nextWarn = CURRENT_WARNS + 1;
         const banner = document.getElementById('timer-box');
         if (banner) {{
             banner.style.background = '#dc3545';
             banner.style.color = '#ffffff';
-            banner.innerText = '🚨 偵測到離開測驗畫面或退出全螢幕違規！正在強制自動交卷...';
+            if (nextWarn >= 3) {{
+                banner.innerText = '🚨 已累計第 3 次離開測驗畫面違規！正在強制自動交卷...';
+            }} else {{
+                banner.innerText = '⚠️ 警告：偵測到離開測驗畫面或退出全螢幕！';
+            }}
         }}
         const buttons = parentDoc.querySelectorAll('button');
-        let clicked = false;
         buttons.forEach(b => {{
             const txt = (b.textContent || b.innerText || '').trim();
-            if (txt.includes('VIOLATION_AUTO_SUBMIT')) {{
+            if (txt.includes('VIOLATION_TRIGGER')) {{
                 b.click();
-                clicked = true;
             }}
         }});
-        if (!clicked) {{
-            buttons.forEach(b => {{
-                const txt = (b.textContent || b.innerText || '').trim();
-                if (txt.includes('確認交卷')) b.click();
-            }});
-        }}
     }}
 
     function markLeft(force) {{
@@ -1042,7 +1286,7 @@ elif st.session_state.stage == "exam":
         if (leftAt) {{
             const awayDuration = Date.now() - leftAt;
             if (awayDuration >= GRACE_MS) {{
-                fireViolationSubmit();
+                fireViolationEvent();
             }} else {{
                 leftAt = null;
             }}
@@ -1059,7 +1303,7 @@ elif st.session_state.stage == "exam":
         }}
 
         if (leftAt && (Date.now() - leftAt >= GRACE_MS)) {{
-            fireViolationSubmit();
+            fireViolationEvent();
         }}
     }}, 300);
 
@@ -1108,7 +1352,7 @@ elif st.session_state.stage == "exam":
     }}, 500);
     </script>
     """
-    components.html(anti_cheat_js, height=62)
+    components.html(anti_cheat_js, height=66)
 
     for idx, q in enumerate(st.session_state.shuffled_questions, 1):
         st.markdown(
@@ -1150,9 +1394,9 @@ elif st.session_state.stage == "submitted":
     """, height=0)
 
     if "違規" in st.session_state.submit_reason:
-        st.error(f"🚨 **{st.session_state.submit_reason}**！系統偵測到您於作答期間離開測驗畫面，已強制鎖定並送出成績。")
+        st.error(f"🚨 **{st.session_state.submit_reason}**！系統偵測到您於作答期間累計 3 次離開測驗畫面，已強制鎖定並送出成績。")
     else:
-        st.success(f"🎉 **{st.session_state.submit_reason}**！成績已自動登錄至老師成績表。")
+        st.success(f"🎉 **{st.session_state.submit_reason}**！成績已自動登錄至老師成績表，現在可以自由使用手機或電腦（請保留此分頁勿關閉，待老師關閉測驗後切回即可查看正解）。")
 
     st.metric(
         label=f"考生：{st.session_state.student_id} {st.session_state.student_name}（滿分 {full_score} 分）",
@@ -1162,50 +1406,4 @@ elif st.session_state.stage == "submitted":
 
     st.divider()
 
-    if exam_status == "開放中":
-        st.info("🔒 **考試尚在進行中：** 為維護考場公平，目前暫不顯示題目與正確答案。待老師宣布結束並**關閉測驗**後，畫面將自動顯示您的完整答題記錄與正解。")
-        if st.button("🔄 檢查老師是否已關閉測驗（查看正解）", use_container_width=True):
-            load_exam_data.clear()
-            st.rerun()
-
-        components.html("""
-        <script>
-        setTimeout(function() {
-            const buttons = window.parent.document.querySelectorAll('button');
-            buttons.forEach(b => {
-                const txt = (b.textContent || b.innerText || '').trim();
-                if (txt.includes('檢查老師是否已關閉測驗')) {
-                    b.click();
-                }
-            });
-        }, 15000);
-        </script>
-        """, height=0)
-    else:
-        st.subheader("📖 個人答題記錄與正確答案對照表")
-        st.caption("老師已結束本次測驗，以下為您剛才的作答內容與標準答案：")
-        records = st.session_state.get("student_review_records", [])
-        if records:
-            for rec in records:
-                pts_badge = f"（得 {rec.get('earned_points', 0)} / {rec.get('max_points', format_num(points_per_q))} 分）"
-                if rec["is_correct"]:
-                    st.markdown(
-                        f"✅ **第 {rec['num']} 題：** {rec['sentence']} {pts_badge}<br/>"
-                        f"<span style='color:#155724; margin-left:1.5em;'>你的作答：<b>{rec['user_ans']}</b>（全對）</span>",
-                        unsafe_allow_html=True
-                    )
-                elif rec.get("is_partial"):
-                    st.markdown(
-                        f"⚠️ **第 {rec['num']} 題：** {rec['sentence']} {pts_badge}<br/>"
-                        f"<span style='color:#856404; margin-left:1.5em;'>你的作答：<b>{rec['user_ans']}</b> ｜ 正確答案：<b style='color:#0c5460;'>{rec['correct_ans']}</b></span>",
-                        unsafe_allow_html=True
-                    )
-                else:
-                    st.markdown(
-                        f"❌ **第 {rec['num']} 題：** {rec['sentence']} {pts_badge}<br/>"
-                        f"<span style='color:#721c24; margin-left:1.5em;'>你的作答：<s>{rec['user_ans']}</s> ｜ 正確答案：<b style='color:#0c5460;'>{rec['correct_ans']}</b></span>",
-                        unsafe_allow_html=True
-                    )
-                st.divider()
-        else:
-            st.caption("（無詳細作答紀錄可顯示）")
+    render_student_post_submit_panel(points_per_q)
