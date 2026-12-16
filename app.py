@@ -26,6 +26,14 @@ st.markdown("""
         -webkit-user-select: text !important;
         user-select: text !important;
     }
+    /* 讓唯讀（disabled）的考生姓名欄位文字顯示為清晰的純黑色 */
+    .stTextInput input:disabled {
+        color: #000000 !important;
+        -webkit-text-fill-color: #000000 !important;
+        opacity: 1 !important;
+        font-weight: 600 !important;
+        background-color: #f8f9fa !important;
+    }
     /* 禁止長按選取題目文字與跳出手機系統選單（保留輸入框可正常打字） */
     .no-copy-zone, .no-copy-zone * {
         -webkit-touch-callout: none !important;
@@ -1163,6 +1171,28 @@ elif st.session_state.stage == "exam":
     const WARMUP_MS = 3500;
     const CURRENT_WARNS = {current_warns};
 
+    // 進入作答頁面時強制捲動至最頂端（涵蓋主視窗與 Streamlit 捲動容器）
+    function scrollExamToTop() {{
+        try {{
+            parentWin.scrollTo(0, 0);
+            parentDoc.documentElement.scrollTop = 0;
+            parentDoc.body.scrollTop = 0;
+            const selectors = [
+                '[data-testid="stAppViewContainer"]',
+                '[data-testid="stMain"]',
+                'section.main',
+                '.main'
+            ];
+            selectors.forEach(sel => {{
+                const el = parentDoc.querySelector(sel);
+                if (el) el.scrollTop = 0;
+            }});
+        }} catch (e) {{}}
+    }}
+    scrollExamToTop();
+    setTimeout(scrollExamToTop, 100);
+    setTimeout(scrollExamToTop, 350);
+
     parentDoc.querySelectorAll('button').forEach(b => {{
         const txt = (b.textContent || b.innerText || '').trim();
         if (txt.includes('VIOLATION_TRIGGER')) {{
@@ -1215,11 +1245,13 @@ elif st.session_state.stage == "exam":
             el.requestFullscreen().then(() => {{
                 wasFullscreen = true;
                 document.getElementById('fs-btn').style.display = 'none';
+                scrollExamToTop();
             }}).catch(() => {{}});
         }} else if (el.webkitRequestFullscreen) {{
             el.webkitRequestFullscreen();
             wasFullscreen = true;
             document.getElementById('fs-btn').style.display = 'none';
+            scrollExamToTop();
         }}
     }}
     const supportsFs = Boolean(parentDoc.documentElement.requestFullscreen || parentDoc.documentElement.webkitRequestFullscreen);
