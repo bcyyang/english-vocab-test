@@ -1123,7 +1123,7 @@ if st.session_state.stage == "login":
         st.query_params["admin"] = "1"
         st.rerun()
 
-# ================= 階段 2：全螢幕作答 ＋ 防切屏（容許 2 次警告、第 3 次交卷） ＋ 防翻譯 ＋ 防貼上/拖曳 =================
+# ================= 階段 2：全螢幕作答 ＋ 防切屏（容許 2 次即時懸浮警語、第 3 次交卷） ＋ 防翻譯 ＋ 防貼上/拖曳 =================
 elif st.session_state.stage == "exam":
     elapsed = time.time() - st.session_state.start_timestamp
     remaining = max(0, int(time_limit_sec - elapsed))
@@ -1134,9 +1134,11 @@ elif st.session_state.stage == "exam":
     st.subheader(f"✍️ {exam_title}")
     st.info(f"考生：**{st.session_state.student_id} {st.session_state.student_name}** ｜ 每題 **{format_num(points_per_q)} 分**（滿分 {full_score} 分；多格題按格數均分）")
 
-    # 顯示已累積的切屏違規警語（第 1 次與第 2 次皆顯示指定警語）
-    if st.session_state.violation_warnings in (1, 2):
-        st.error("⚠️ 警告：偵測到離開測驗畫面或退出全螢幕！")
+    # 顯示已累積的切屏違規警語（區分第一次警告與第二次警告）
+    if st.session_state.violation_warnings == 1:
+        st.error("⚠️ 第一次警告：偵測到離開測驗畫面或退出全螢幕！")
+    elif st.session_state.violation_warnings == 2:
+        st.error("⚠️ 第二次警告：偵測到離開測驗畫面或退出全螢幕！")
 
     # 隱藏觸發按鈕：前 2 次記錄警告並刷新警語，第 3 次直接強制交卷
     if st.button("VIOLATION_TRIGGER", key="hidden_violation_btn"):
@@ -1167,9 +1169,64 @@ elif st.session_state.stage == "exam":
     const parentDoc = window.parent.document;
     const parentWin = window.parent;
     const GRACE_MS = {grace_ms};
-    const EXAM_LOADED_AT = Date.now();
-    const WARMUP_MS = 3500;
     const CURRENT_WARNS = {current_warns};
+
+    function getWarningMessage(warnNum) {{
+        if (warnNum === 1) {{
+            return '⚠️ 第一次警告：偵測到離開測驗畫面或退出全螢幕！';
+        }} else if (warnNum === 2) {{
+            return '⚠️ 第二次警告：偵測到離開測驗畫面或退出全螢幕！';
+        }} else {{
+            return '🚨 已累計第 3 次離開測驗畫面違規！正在強制自動交卷...';
+        }}
+    }}
+
+    // 在最外層螢幕頂端建立固定懸浮紅色警語橫幅（0.1 秒內立即顯示，不受頁面捲動位置影響）
+    function showImmediateFloatingAlert(textMsg, showFsRestore) {{
+        let bar = parentDoc.getElementById('immediate-cheat-alert-bar');
+        if (!bar) {{
+            bar = parentDoc.createElement('div');
+            bar.id = 'immediate-cheat-alert-bar';
+            bar.style.position = 'fixed';
+            bar.style.top = '0';
+            bar.style.left = '0';
+            bar.style.right = '0';
+            bar.style.zIndex = '999999';
+            bar.style.background = '#dc3545';
+            bar.style.color = '#ffffff';
+            bar.style.fontFamily = 'sans-serif';
+            bar.style.fontWeight = 'bold';
+            bar.style.fontSize = '16px';
+            bar.style.textAlign = 'center';
+            bar.style.padding = '12px 14px';
+            bar.style.boxShadow = '0 4px 12px rgba(0,0,0,0.35)';
+            parentDoc.body.appendChild(bar);
+        }}
+        bar.style.display = 'block';
+        bar.innerHTML = `<span>${{textMsg}}</span>` + (showFsRestore
+            ? `<button id="float-fs-restore-btn" style="margin-left:12px; padding:4px 10px; font-size:13px; font-weight:bold; border-radius:5px; border:1px solid #fff; background:#fff; color:#dc3545; cursor:pointer;">⛶ 恢復全螢幕</button>`
+            : '');
+        const restoreBtn = parentDoc.getElementById('float-fs-restore-btn');
+        if (restoreBtn) {{
+            restoreBtn.onclick = function() {{ ensureFullScreen(); }};
+        }}
+    }}
+
+    function hideImmediateFloatingAlert() {{
+        const bar = parentDoc.getElementById('immediate-cheat-alert-bar');
+        if (bar) bar.style.display = 'none';
+    }}
+
+    // 若已累計 1 或 2 次違規，頁面重新渲染後立即維持對應次數的頂端懸浮警語
+    if (CURRENT_WARNS === 1 || CURRENT_WARNS === 2) {{
+        const needFs = Boolean(
+            (parentDoc.documentElement.requestFullscreen || parentDoc.documentElement.webkitRequestFullscreen) &&
+            !(parentDoc.fullscreenElement || parentDoc.webkitFullscreenElement)
+        );
+        showImmediateFloatingAlert(getWarningMessage(CURRENT_WARNS), needFs);
+    }} else {{
+        hideImmediateFloatingAlert();
+    }}
 
     // 進入作答頁面時強制捲動至最頂端（涵蓋主視窗與 Streamlit 捲動容器）
     function scrollExamToTop() {{
@@ -1226,7 +1283,6 @@ elif st.session_state.stage == "exam":
         parentDoc.addEventListener('cut', function(e) {{
             if (e.target.tagName !== 'INPUT') e.preventDefault();
         }}, {{ passive: false }});
-        // 全面禁止在輸入框貼上（paste）與拖曳文字（drop）
         parentDoc.addEventListener('paste', function(e) {{
             e.preventDefault();
         }}, {{ passive: false }});
@@ -1245,12 +1301,16 @@ elif st.session_state.stage == "exam":
             el.requestFullscreen().then(() => {{
                 wasFullscreen = true;
                 document.getElementById('fs-btn').style.display = 'none';
+                const floatBtn = parentDoc.getElementById('float-fs-restore-btn');
+                if (floatBtn) floatBtn.style.display = 'none';
                 scrollExamToTop();
             }}).catch(() => {{}});
         }} else if (el.webkitRequestFullscreen) {{
             el.webkitRequestFullscreen();
             wasFullscreen = true;
             document.getElementById('fs-btn').style.display = 'none';
+            const floatBtn = parentDoc.getElementById('float-fs-restore-btn');
+            if (floatBtn) floatBtn.style.display = 'none';
             scrollExamToTop();
         }}
     }}
@@ -1280,24 +1340,26 @@ elif st.session_state.stage == "exam":
     let leftAt = null;
     let triggeredThisCycle = false;
 
-    function isWarmingUp() {{
-        return (Date.now() - EXAM_LOADED_AT) < WARMUP_MS;
-    }}
-
     function fireViolationEvent() {{
         if (triggeredThisCycle) return;
         triggeredThisCycle = true;
         const nextWarn = CURRENT_WARNS + 1;
+        const isNotFs = supportsFs && !(parentDoc.fullscreenElement || parentDoc.webkitFullscreenElement);
+        const msg = getWarningMessage(nextWarn);
+
+        if (nextWarn >= 3) {{
+            showImmediateFloatingAlert(msg, false);
+        }} else {{
+            showImmediateFloatingAlert(msg, isNotFs);
+        }}
+
         const banner = document.getElementById('timer-box');
         if (banner) {{
             banner.style.background = '#dc3545';
             banner.style.color = '#ffffff';
-            if (nextWarn >= 3) {{
-                banner.innerText = '🚨 已累計第 3 次離開測驗畫面違規！正在強制自動交卷...';
-            }} else {{
-                banner.innerText = '⚠️ 警告：偵測到離開測驗畫面或退出全螢幕！';
-            }}
+            banner.innerText = msg;
         }}
+
         const buttons = parentDoc.querySelectorAll('button');
         buttons.forEach(b => {{
             const txt = (b.textContent || b.innerText || '').trim();
@@ -1307,8 +1369,7 @@ elif st.session_state.stage == "exam":
         }});
     }}
 
-    function markLeft(force) {{
-        if (!force && isWarmingUp()) return;
+    function markLeft() {{
         if (!leftAt) {{
             leftAt = Date.now();
         }}
@@ -1325,30 +1386,30 @@ elif st.session_state.stage == "exam":
         }}
     }}
 
+    // 每 150ms 高頻偵測，確保退出全螢幕或切屏超過寬限時間時立即觸發警語
     setInterval(function() {{
-        if (parentDoc.hidden) {{
-            markLeft(true);
-        }} else if (!parentDoc.hasFocus() && !isWarmingUp()) {{
-            markLeft(false);
-        }} else if (parentDoc.hasFocus() && leftAt) {{
+        const currentlyFs = Boolean(parentDoc.fullscreenElement || parentDoc.webkitFullscreenElement);
+        if (parentDoc.hidden || !parentDoc.hasFocus() || (wasFullscreen && !currentlyFs)) {{
+            markLeft();
+        }} else if (leftAt) {{
             checkReturn();
         }}
 
         if (leftAt && (Date.now() - leftAt >= GRACE_MS)) {{
             fireViolationEvent();
         }}
-    }}, 300);
+    }}, 150);
 
     parentDoc.addEventListener('visibilitychange', function() {{
         if (parentDoc.hidden) {{
-            markLeft(true);
+            markLeft();
         }} else {{
             checkReturn();
         }}
     }});
 
-    parentWin.addEventListener('blur', function() {{ markLeft(false); }});
-    parentWin.addEventListener('pagehide', function() {{ markLeft(true); }});
+    parentWin.addEventListener('blur', function() {{ markLeft(); }});
+    parentWin.addEventListener('pagehide', function() {{ markLeft(); }});
     parentWin.addEventListener('focus', checkReturn);
     parentWin.addEventListener('pageshow', checkReturn);
 
@@ -1356,9 +1417,12 @@ elif st.session_state.stage == "exam":
         if (parentDoc.fullscreenElement) {{
             wasFullscreen = true;
             document.getElementById('fs-btn').style.display = 'none';
+            const floatBtn = parentDoc.getElementById('float-fs-restore-btn');
+            if (floatBtn) floatBtn.style.display = 'none';
             checkReturn();
-        }} else if (wasFullscreen && !isWarmingUp()) {{
-            markLeft(true);
+        }} else if (wasFullscreen) {{
+            document.getElementById('fs-btn').style.display = 'inline-block';
+            markLeft();
         }}
     }});
 
@@ -1419,6 +1483,8 @@ elif st.session_state.stage == "exam":
 elif st.session_state.stage == "submitted":
     components.html("""
     <script>
+        const floatBar = window.parent.document.getElementById('immediate-cheat-alert-bar');
+        if (floatBar) floatBar.style.display = 'none';
         if (window.parent.document.fullscreenElement && window.parent.document.exitFullscreen) {
             window.parent.document.exitFullscreen().catch(() => {});
         }
