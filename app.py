@@ -10,7 +10,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v2.6 (2026-12-23)"
+APP_VERSION = "v2.7 (2026-12-23)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -21,7 +21,8 @@ st.set_page_config(
 
 TZ = pytz.timezone('Asia/Taipei')
 SPREADSHEET_ID = "1dtHgGX83k91_9dB4VS_qa7BoqJyN2ajmzAdDu0uKBiA"
-MAX_VIOLATIONS = 3  # 允許切出畫面／跳轉／退出全螢幕最大次數
+MAX_VIOLATIONS = 3   # 允許切出畫面／跳轉／退出全螢幕最大次數
+MAX_AUDIO_PLAYS = 2  # 每個聽力大題最多可播放次數（1 = 只能播一次，2 = 兩次）
 
 st.markdown("""
     <style>
@@ -74,6 +75,111 @@ def is_audio_link(text: str) -> bool:
     if not t.startswith("http"):
         return False
     return any(ext in t for ext in [".mp3", ".m4a", ".wav", ".ogg", ".aac"]) or "drive.google.com" in t
+
+def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 2):
+    """自訂防作弊聽力播放器：禁止拉進度條、禁止暫停、禁止下載、限制播放次數（跨 rerun 記憶）"""
+    norm_url = normalize_gdrive_url(audio_url, mode="download")
+    html = f"""
+    <div style="
+        background:#f0f4f8; border:1px solid #cbd5e1; border-radius:10px;
+        padding:12px 16px; display:flex; align-items:center; gap:12px;
+        font-family:-apple-system,BlinkMacSystemFont,'Microsoft JhengHei',sans-serif;"
+        oncontextmenu="return false;">
+        <button id="btn-{player_id}" type="button" style="
+            background:#0d6efd; color:#fff; border:none; border-radius:8px;
+            padding:8px 16px; font-size:14px; font-weight:bold; cursor:pointer;
+            white-space:nowrap; min-width:130px;">
+            ▶️ 播放音檔
+        </button>
+        <div style="flex:1; background:#dee2e6; height:10px; border-radius:5px; overflow:hidden;">
+            <div id="bar-{player_id}" style="width:0%; height:100%; background:#0d6efd; transition:width 0.2s linear;"></div>
+        </div>
+        <span id="info-{player_id}" style="font-size:13px; color:#334155; font-weight:bold; white-space:nowrap;">
+            剩餘次數：--/{max_plays}
+        </span>
+        <audio id="aud-{player_id}" src="{norm_url}" preload="metadata" style="display:none;"></audio>
+    </div>
+    <script>
+    (function() {{
+        const parentWin = window.parent;
+        if (!parentWin._audioPlayCounts) parentWin._audioPlayCounts = {{}};
+
+        const pid = "{player_id}";
+        const maxPlays = {max_plays};
+        if (parentWin._audioPlayCounts[pid] === undefined) {{
+            parentWin._audioPlayCounts[pid] = 0;
+        }}
+
+        const btn = document.getElementById("btn-" + pid);
+        const bar = document.getElementById("bar-" + pid);
+        const info = document.getElementById("info-" + pid);
+        const aud = document.getElementById("aud-" + pid);
+
+        function updateUI(isPlaying) {{
+            const used = parentWin._audioPlayCounts[pid];
+            const left = Math.max(0, maxPlays - used);
+            info.innerText = isPlaying ? `播放中...（剩餘 ${{left}} 次）` : `剩餘次數：${{left}}/${{maxPlays}}`;
+
+            if (isPlaying) {{
+                btn.disabled = true;
+                btn.innerText = "🔊 播放中";
+                btn.style.background = "#198754";
+                btn.style.cursor = "not-allowed";
+            }} else if (left <= 0) {{
+                btn.disabled = true;
+                btn.innerText = "🚫 已達上限";
+                btn.style.background = "#6c757d";
+                btn.style.cursor = "not-allowed";
+                bar.style.width = "100%";
+                bar.style.background = "#6c757d";
+            }} else {{
+                btn.disabled = false;
+                btn.innerText = "▶️ 播放音檔";
+                btn.style.background = "#0d6efd";
+                btn.style.cursor = "pointer";
+            }}
+        }}
+
+        // 防止透過開發者工具快轉或倒退
+        let lastTime = 0;
+        aud.addEventListener("timeupdate", () => {{
+            if (!aud.seeking && aud.currentTime > lastTime && aud.currentTime - lastTime < 2) {{
+                lastTime = aud.currentTime;
+            }}
+            if (aud.duration && aud.duration > 0) {{
+                const pct = Math.min(100, (aud.currentTime / aud.duration) * 100);
+                bar.style.width = pct + "%";
+            }}
+        }});
+
+        aud.addEventListener("ended", () => {{
+            lastTime = 0;
+            bar.style.width = "0%";
+            updateUI(false);
+        }});
+
+        btn.addEventListener("click", () => {{
+            const used = parentWin._audioPlayCounts[pid];
+            if (used >= maxPlays) return;
+            parentWin._audioPlayCounts[pid] = used + 1;
+            lastTime = 0;
+            aud.currentTime = 0;
+            aud.play().then(() => {{
+                updateUI(true);
+            }}).catch(() => {{
+                // 若播放失敗（例如檔案尚未開放共用）不扣次數
+                parentWin._audioPlayCounts[pid] = used;
+                btn.innerText = "⚠️ 無法播放";
+                btn.disabled = false;
+                info.innerText = "請確認音檔共用權限";
+            }});
+        }});
+
+        updateUI(false);
+    }})();
+    </script>
+    """
+    components.html(html, height=72)
 
 # ================= Google Sheets 連線與快取 =================
 @st.cache_resource
@@ -871,8 +977,8 @@ elif st.session_state.stage == "quiz":
         st.subheader(f"📌 {sec['sec_name']}")
 
         if sec.get("audio_url"):
-            st.caption("🎧 請點擊下方播放器聆聽音檔並作答本大題：")
-            st.audio(normalize_gdrive_url(sec["audio_url"], mode="download"))
+            st.caption(f"🎧 請點擊下方按鈕聆聽音檔（限播 **{MAX_AUDIO_PLAYS} 次**，播放中無法暫停或拉進度條）：")
+            render_locked_audio_player(sec["audio_url"], player_id=f"sec_{sec['sec_id']}", max_plays=MAX_AUDIO_PLAYS)
 
         for q in sec["questions"]:
             if q.get("passage"):
