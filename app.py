@@ -10,7 +10,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v2.5 (2026-12-23)"
+APP_VERSION = "v2.6 (2026-12-23)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -582,7 +582,7 @@ elif st.session_state.stage == "quiz":
         grade_and_submit(reason="⏰ 時間到自動交卷")
         st.rerun()
 
-    # 畫面最上方固定顯示累計違規提示條
+    # 畫面最上方固定顯示累計違規提示條（作為靜態雙重保險）
     if st.session_state.violations > 0:
         st.error(f"⚠️ 目前已累計違規：{st.session_state.violations} / {MAX_VIOLATIONS} 次（滿 {MAX_VIOLATIONS} 次將自動強制交卷）")
 
@@ -637,7 +637,7 @@ elif st.session_state.stage == "quiz":
         }} catch (err) {{}}
     }};
 
-    // 建立固定在右上角（top: 56px 避開 Streamlit 工具列）、不隨捲動消失的計時條
+    // 建立固定在右上角（top: 56px 避開 Streamlit 工具列）、不隨捲動消失的計時＋違規警語列
     let hud = parentDoc.getElementById('fixed-exam-hud');
     if (!hud) {{
         hud = parentDoc.createElement('div');
@@ -659,6 +659,11 @@ elif st.session_state.stage == "quiz":
         `;
         hud.innerHTML = `
             <span id="hud-timer-text" style="font-size:16px; font-weight:bold; color:#664d03; white-space:nowrap;">⏳ 計算中...</span>
+            <span id="hud-violation-badge" style="
+                font-size:14px; font-weight:bold; padding:4px 10px;
+                border-radius:6px; white-space:nowrap;">
+                違規 0/${{maxV}}
+            </span>
             <button id="hud-fs-btn" type="button" style="
                 background:#0d6efd; color:#fff; border:none;
                 padding:6px 12px; border-radius:6px; font-size:14px;
@@ -670,7 +675,24 @@ elif st.session_state.stage == "quiz":
     }}
 
     const hudTimerText = parentDoc.getElementById('hud-timer-text');
+    const hudViolationBadge = parentDoc.getElementById('hud-violation-badge');
     const hudFsBtn = parentDoc.getElementById('hud-fs-btn');
+
+    // 即時更新固定顯示在螢幕上的違規警語徽章
+    function updateHudViolationBadge() {{
+        if (!hudViolationBadge) return;
+        const c = parentWin._currentViolations || 0;
+        if (c > 0) {{
+            hudViolationBadge.innerText = `⚠️ 違規 ${{c}}/${{maxV}}`;
+            hudViolationBadge.style.background = '#dc3545';
+            hudViolationBadge.style.color = '#ffffff';
+        }} else {{
+            hudViolationBadge.innerText = `違規 0/${{maxV}}`;
+            hudViolationBadge.style.background = '#e9ecef';
+            hudViolationBadge.style.color = '#495057';
+        }}
+    }}
+    updateHudViolationBadge();
 
     function updateHudFsBtn() {{
         if (!hudFsBtn) return;
@@ -724,6 +746,9 @@ elif st.session_state.stage == "quiz":
     parentWin._showViolationLock = function(count) {{
         if (parentDoc.getElementById('fs-lock-overlay')) return;
 
+        // 立刻更新右上角的固定違規警語
+        updateHudViolationBadge();
+
         const isFinal = (count >= maxV);
         const overlay = parentDoc.createElement('div');
         overlay.id = 'fs-lock-overlay';
@@ -776,7 +801,7 @@ elif st.session_state.stage == "quiz":
             // 1. 給予 3 秒冷卻保護，防止切回全螢幕時誤觸連扣
             parentWin._lastViolationTime = Date.now() + 3000;
 
-            // 2. 如果是違規未滿上限，直接在本次真實點擊的第一行「原生呼叫」全螢幕（最優先）
+            // 2. 如果是違規未滿上限，直接在本次真實點擊的第一行「原生呼叫」全螢幕
             if (!isFinal) {{
                 try {{
                     const docEl = parentDoc.documentElement;
@@ -794,7 +819,7 @@ elif st.session_state.stage == "quiz":
             parentDoc.querySelectorAll('#fs-lock-overlay').forEach(el => el.remove());
             setTimeout(updateHudFsBtn, 300);
 
-            // 4. 延遲 600ms（等全螢幕完全切換穩定後）再通知後端紀錄違規次數，避免 Streamlit rerun 打斷全螢幕
+            // 4. 延遲 600ms（等全螢幕完全切換穩定後）再通知後端紀錄違規次數
             setTimeout(() => {{
                 clickHiddenButton('VIOLATION_TRIGGER');
             }}, 600);
