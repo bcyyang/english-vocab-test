@@ -12,7 +12,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v3.1 (2026-12-23)"
+APP_VERSION = "v3.2 (2026-12-23)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -201,7 +201,7 @@ def render_sound_test_widget():
     components.html(html, height=74)
 
 def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 1):
-    """自訂防作弊聽力播放器：後端抓取音檔轉 base64 內嵌播放，避免 Google Drive 跨網域/病毒掃描頁導致無法播放"""
+    """自訂防作弊聽力播放器（外層持久化版本）：將 Audio 物件掛載於 window.parent，避免頁面 rerun / 跳轉 / 違規視窗打斷播放"""
     audio_bytes, fetch_status = fetch_gdrive_audio_bytes(audio_url)
     if audio_bytes:
         b64_audio = base64.b64encode(audio_bytes).decode("utf-8")
@@ -246,24 +246,51 @@ def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 
             <span id="volval-{player_id}" style="font-size:12px; color:#475569; font-weight:bold; width:36px;">80%</span>
         </div>
         {fallback_note}
-        <audio id="aud-{player_id}" src="{audio_src}" preload="auto" style="display:none;"></audio>
     </div>
     <script>
     (function() {{
         const parentWin = window.parent;
         if (!parentWin._audioPlayCounts) parentWin._audioPlayCounts = {{}};
+        if (!parentWin._audioObjects) parentWin._audioObjects = {{}};
+        if (!parentWin._audioPlayingFlags) parentWin._audioPlayingFlags = {{}};
+        if (!parentWin._audioFinishedFlags) parentWin._audioFinishedFlags = {{}};
         if (parentWin._examVolume === undefined) parentWin._examVolume = 0.8;
 
         const pid = "{player_id}";
         const maxPlays = {max_plays};
+        const audioSrc = "{audio_src}";
+
         if (parentWin._audioPlayCounts[pid] === undefined) {{
             parentWin._audioPlayCounts[pid] = 0;
         }}
+        if (parentWin._audioPlayingFlags[pid] === undefined) {{
+            parentWin._audioPlayingFlags[pid] = false;
+        }}
+        if (parentWin._audioFinishedFlags[pid] === undefined) {{
+            parentWin._audioFinishedFlags[pid] = false;
+        }}
 
+        // 掛載並持久化 Audio 物件於外層視窗，防止 iframe 重建打斷音檔
+        if (!parentWin._audioObjects[pid]) {{
+            const a = new parentWin.Audio(audioSrc);
+            a.preload = "auto";
+            a.volume = parentWin._examVolume;
+            a.addEventListener("ended", () => {{
+                parentWin._audioPlayingFlags[pid] = false;
+                if (parentWin._audioPlayCounts[pid] >= maxPlays) {{
+                    parentWin._audioFinishedFlags[pid] = true;
+                }}
+            }});
+            a.addEventListener("play", () => {{
+                parentWin._audioPlayingFlags[pid] = true;
+            }});
+            parentWin._audioObjects[pid] = a;
+        }}
+
+        const aud = parentWin._audioObjects[pid];
         const btn = document.getElementById("btn-" + pid);
         const bar = document.getElementById("bar-" + pid);
         const info = document.getElementById("info-" + pid);
-        const aud = document.getElementById("aud-" + pid);
         const volSlider = document.getElementById("vol-" + pid);
         const volVal = document.getElementById("volval-" + pid);
 
@@ -278,21 +305,31 @@ def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 
             volVal.innerText = Math.round(v * 100) + "%";
         }});
 
-        function updateUI(isPlaying) {{
-            const used = parentWin._audioPlayCounts[pid];
+        function syncUI() {{
+            if (!btn || !bar || !info) return;
+            const used = parentWin._audioPlayCounts[pid] || 0;
             const left = Math.max(0, maxPlays - used);
-            info.innerText = isPlaying ? `播放中...（剩餘 ${{left}} 次）` : `剩餘次數：${{left}}/${{maxPlays}}`;
+            const isPlaying = !aud.paused && !aud.ended;
+            const isFinished = parentWin._audioFinishedFlags[pid] || (left <= 0 && !isPlaying && aud.ended);
 
             if (isPlaying) {{
+                parentWin._audioPlayingFlags[pid] = true;
                 btn.disabled = true;
                 btn.innerText = "🔊 播放中";
                 btn.style.background = "#198754";
                 btn.style.cursor = "not-allowed";
-            }} else if (left <= 0) {{
+                info.innerText = `播放中...（剩餘 ${{left}} 次）`;
+                bar.style.background = "#0d6efd";
+                if (aud.duration && aud.duration > 0) {{
+                    const pct = Math.min(100, (aud.currentTime / aud.duration) * 100);
+                    bar.style.width = pct + "%";
+                }}
+            }} else if (isFinished || left <= 0) {{
                 btn.disabled = true;
                 btn.innerText = "🚫 已達上限";
                 btn.style.background = "#6c757d";
                 btn.style.cursor = "not-allowed";
+                info.innerText = `剩餘次數：0/${{maxPlays}}`;
                 bar.style.width = "100%";
                 bar.style.background = "#6c757d";
             }} else {{
@@ -300,45 +337,33 @@ def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 
                 btn.innerText = "▶️ 播放音檔";
                 btn.style.background = "#0d6efd";
                 btn.style.cursor = "pointer";
+                info.innerText = `剩餘次數：${{left}}/${{maxPlays}}`;
+                bar.style.width = "0%";
+                bar.style.background = "#0d6efd";
             }}
         }}
 
-        let lastTime = 0;
-        aud.addEventListener("timeupdate", () => {{
-            if (!aud.seeking && aud.currentTime > lastTime && aud.currentTime - lastTime < 2) {{
-                lastTime = aud.currentTime;
-            }}
-            if (aud.duration && aud.duration > 0) {{
-                const pct = Math.min(100, (aud.currentTime / aud.duration) * 100);
-                bar.style.width = pct + "%";
-            }}
-        }});
-
-        aud.addEventListener("ended", () => {{
-            lastTime = 0;
-            bar.style.width = "0%";
-            updateUI(false);
-        }});
-
         btn.addEventListener("click", () => {{
-            const used = parentWin._audioPlayCounts[pid];
-            if (used >= maxPlays) return;
+            const used = parentWin._audioPlayCounts[pid] || 0;
+            if (used >= maxPlays || !aud.paused) return;
             parentWin._audioPlayCounts[pid] = used + 1;
-            lastTime = 0;
             aud.currentTime = 0;
             aud.volume = parentWin._examVolume;
             aud.play().then(() => {{
-                updateUI(true);
+                parentWin._audioPlayingFlags[pid] = true;
+                syncUI();
             }}).catch((err) => {{
                 parentWin._audioPlayCounts[pid] = used;
                 btn.innerText = "⚠️ 無法播放";
                 btn.disabled = false;
                 info.innerText = (err && err.message) ? err.message.slice(0, 30) : "請確認音檔共用權限";
-                updateUI(false);
+                syncUI();
             }});
         }});
 
-        updateUI(false);
+        syncUI();
+        // 定時同步外層 Audio 狀態與進度條
+        setInterval(syncUI, 250);
     }})();
     </script>
     """
