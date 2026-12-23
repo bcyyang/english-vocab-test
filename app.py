@@ -6,11 +6,13 @@ from google.oauth2.service_account import Credentials
 import random
 import re
 import time
+import io
+import base64
 from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v2.9 (2026-12-23)"
+APP_VERSION = "v3.1 (2026-12-23)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -50,20 +52,24 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ================= 輔助函式：轉換 Google Drive 音檔與圖片連結 =================
+def extract_gdrive_file_id(url: str) -> str:
+    url = str(url).strip()
+    if not url:
+        return ""
+    m = re.search(r"/file/d/([a-zA-Z0-9_-]+)", url)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"[?&]id=([a-zA-Z0-9_-]+)", url)
+    if m2 and "drive.google.com" in url:
+        return m2.group(1)
+    return ""
+
 def normalize_gdrive_url(url: str, mode="download") -> str:
     """將 Google Drive 分享連結自動轉為可直接播放/顯示的網址"""
     url = str(url).strip()
     if not url:
         return ""
-    file_id = None
-    m = re.search(r"/file/d/([a-zA-Z0-9_-]+)", url)
-    if m:
-        file_id = m.group(1)
-    else:
-        m2 = re.search(r"[?&]id=([a-zA-Z0-9_-]+)", url)
-        if m2 and "drive.google.com" in url:
-            file_id = m2.group(1)
-
+    file_id = extract_gdrive_file_id(url)
     if file_id:
         if mode == "image":
             return f"https://drive.google.com/thumbnail?id={file_id}&sz=w1000"
@@ -75,6 +81,51 @@ def is_audio_link(text: str) -> bool:
     if not t.startswith("http"):
         return False
     return any(ext in t for ext in [".mp3", ".m4a", ".wav", ".ogg", ".aac"]) or "drive.google.com" in t
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_gdrive_audio_bytes(url: str):
+    """透過後端 Service Account 或公開下載抓取音檔 bytes，解決瀏覽器跨網域/Cookie/病毒掃描頁阻擋"""
+    url = str(url).strip()
+    file_id = extract_gdrive_file_id(url)
+    if not file_id:
+        return None, "非 Google Drive 連結"
+
+    api_err = ""
+    try:
+        from googleapiclient.discovery import build
+        from googleapiclient.http import MediaIoBaseDownload
+
+        creds_dict = dict(st.secrets["gcp_service_account"])
+        scopes = ["https://www.googleapis.com/auth/drive.readonly"]
+        creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
+        drive_service = build("drive", "v3", credentials=creds, cache_discovery=False)
+        request = drive_service.files().get_media(fileId=file_id)
+        buf = io.BytesIO()
+        downloader = MediaIoBaseDownload(buf, request)
+        done = False
+        while not done:
+            _, done = downloader.next_chunk()
+        data = buf.getvalue()
+        if len(data) > 100:
+            return data, "OK (Drive API)"
+    except Exception as e_api:
+        api_err = str(e_api)
+
+    try:
+        import requests
+        sess = requests.Session()
+        dl_url = f"https://drive.google.com/uc?export=download&id={file_id}"
+        resp = sess.get(dl_url, timeout=20)
+        if "confirm=" in resp.text or "virus scan warning" in resp.text.lower():
+            m = re.search(r'confirm=([0-9A-Za-z_-]+)', resp.text)
+            if m:
+                resp = sess.get(f"https://drive.google.com/uc?export=download&confirm={m.group(1)}&id={file_id}", timeout=20)
+        ctype = resp.headers.get("Content-Type", "").lower()
+        if resp.status_code == 200 and "text/html" not in ctype and len(resp.content) > 100:
+            return resp.content, "OK (Direct)"
+        return None, f"Drive API 失敗: {api_err} | HTTP {resp.status_code} ({ctype})"
+    except Exception as e_req:
+        return None, f"Drive API 失敗: {api_err} | 備援失敗: {e_req}"
 
 def render_sound_test_widget():
     """登入頁專用：內建瀏覽器合成提示音的耳機／音量測試工具（免上傳測試音檔、支援跨頁記憶音量）"""
@@ -123,7 +174,6 @@ def render_sound_test_widget():
                 const vol = parseFloat(slider.value);
                 const now = ctx.currentTime;
 
-                // 播放三段柔和提示音（Do-Mi-Sol）讓學生測試耳機與音量
                 const notes = [523.25, 659.25, 783.99];
                 notes.forEach((freq, i) => {
                     const osc = ctx.createOscillator();
@@ -151,8 +201,25 @@ def render_sound_test_widget():
     components.html(html, height=74)
 
 def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 1):
-    """自訂防作弊聽力播放器：禁止拉進度條、禁止暫停、禁止下載、限制播放次數，並內建即時音量調整滑桿"""
-    norm_url = normalize_gdrive_url(audio_url, mode="download")
+    """自訂防作弊聽力播放器：後端抓取音檔轉 base64 內嵌播放，避免 Google Drive 跨網域/病毒掃描頁導致無法播放"""
+    audio_bytes, fetch_status = fetch_gdrive_audio_bytes(audio_url)
+    if audio_bytes:
+        b64_audio = base64.b64encode(audio_bytes).decode("utf-8")
+        lower_u = str(audio_url).lower()
+        if ".m4a" in lower_u or ".aac" in lower_u:
+            mime = "audio/mp4"
+        elif ".wav" in lower_u:
+            mime = "audio/wav"
+        elif ".ogg" in lower_u:
+            mime = "audio/ogg"
+        else:
+            mime = "audio/mpeg"
+        audio_src = f"data:{mime};base64,{b64_audio}"
+        fallback_note = ""
+    else:
+        audio_src = normalize_gdrive_url(audio_url, mode="download")
+        fallback_note = f"<div style='font-size:12px;color:#b02a37;'>⚠️ 音檔預載提示：{fetch_status}</div>"
+
     html = f"""
     <div style="
         background:#f0f4f8; border:1px solid #cbd5e1; border-radius:10px;
@@ -178,7 +245,8 @@ def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 
             <input id="vol-{player_id}" type="range" min="0" max="1" step="0.05" value="0.8" style="width:180px; cursor:pointer;">
             <span id="volval-{player_id}" style="font-size:12px; color:#475569; font-weight:bold; width:36px;">80%</span>
         </div>
-        <audio id="aud-{player_id}" src="{norm_url}" preload="metadata" style="display:none;"></audio>
+        {fallback_note}
+        <audio id="aud-{player_id}" src="{audio_src}" preload="auto" style="display:none;"></audio>
     </div>
     <script>
     (function() {{
@@ -199,7 +267,6 @@ def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 
         const volSlider = document.getElementById("vol-" + pid);
         const volVal = document.getElementById("volval-" + pid);
 
-        // 同步在登入頁測試好的音量
         aud.volume = parentWin._examVolume;
         volSlider.value = parentWin._examVolume;
         volVal.innerText = Math.round(parentWin._examVolume * 100) + "%";
@@ -262,11 +329,12 @@ def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 
             aud.volume = parentWin._examVolume;
             aud.play().then(() => {{
                 updateUI(true);
-            }}).catch(() => {{
+            }}).catch((err) => {{
                 parentWin._audioPlayCounts[pid] = used;
                 btn.innerText = "⚠️ 無法播放";
                 btn.disabled = false;
-                info.innerText = "請確認音檔共用權限";
+                info.innerText = (err && err.message) ? err.message.slice(0, 30) : "請確認音檔共用權限";
+                updateUI(false);
             }});
         }});
 
@@ -274,7 +342,7 @@ def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 
     }})();
     </script>
     """
-    components.html(html, height=106)
+    components.html(html, height=122 if fallback_note else 106)
 
 # ================= Google Sheets 連線與快取 =================
 @st.cache_resource
@@ -293,7 +361,6 @@ def get_spreadsheet():
 
 @st.cache_data(ttl=60)
 def list_bank_sheets():
-    """自動掃描所有包含『題庫』的工作表名稱，供老師後台切換"""
     sh = get_spreadsheet()
     titles = [ws.title for ws in sh.worksheets()]
     banks = [t for t in titles if "題庫" in t]
@@ -301,7 +368,6 @@ def list_bank_sheets():
 
 @st.cache_data(ttl=60)
 def list_roster_sheets():
-    """自動掃描所有包含『名單』的工作表名稱，供老師後台切換班級"""
     sh = get_spreadsheet()
     titles = [ws.title for ws in sh.worksheets()]
     rosters = [t for t in titles if "名單" in t]
@@ -309,14 +375,12 @@ def list_roster_sheets():
 
 @st.cache_data(ttl=60)
 def load_sheet_data(worksheet_name):
-    """快取 60 秒，降低 60 人同時連線時的 Google API 讀取壓力"""
     sh = get_spreadsheet()
     ws = sh.worksheet(worksheet_name)
     return ws.get_all_records()
 
 @st.cache_data(ttl=30)
 def load_settings():
-    """讀取『測驗設定』分頁"""
     rows = load_sheet_data("測驗設定")
     settings = {}
     for r in rows:
@@ -327,7 +391,6 @@ def load_settings():
     return settings
 
 def update_setting_in_sheet(updates: dict):
-    """老師後台儲存設定回『測驗設定』分頁"""
     sh = get_spreadsheet()
     ws = sh.worksheet("測驗設定")
     all_vals = ws.get_all_values()
@@ -343,7 +406,6 @@ def update_setting_in_sheet(updates: dict):
             ws.append_row([k, str(v)])
 
 def append_row_with_retry(worksheet_name, row_values, max_retries=5):
-    """高併發寫入保護：隨機錯峰延遲 + 指數退避重試"""
     time.sleep(random.uniform(0.3, 1.5))
     sh = get_spreadsheet()
     ws = sh.worksheet(worksheet_name)
@@ -358,7 +420,7 @@ def append_row_with_retry(worksheet_name, row_values, max_retries=5):
             time.sleep(wait_time)
     return False
 
-# ================= 試卷組裝（保留大題與題號順序，打亂選項內容，支援單題圖片與題組文章） =================
+# ================= 試卷組裝 =================
 def build_exam_sections(raw_rows):
     def sort_key(row):
         sec_raw = str(row.get("大題編號", "1")).strip()
@@ -520,7 +582,7 @@ def grade_and_submit(reason="正常交卷"):
     st.session_state.submitted_records = detail_logs
     st.session_state.stage = "done"
 
-# ================= 交卷後面板（移除所有遮罩與固定計時條＋解除監聽） =================
+# ================= 交卷後面板 =================
 def render_student_post_submit_panel():
     components.html("""
     <script>
@@ -562,7 +624,7 @@ def render_student_post_submit_panel():
         else:
             st.warning("🔒 老師尚未開放檢討答案，請稍後等候老師通知。")
 
-# ================= 階段 0：老師管理後台（側邊欄） =================
+# ================= 階段 0：老師管理後台 =================
 with st.sidebar:
     st.header("👩‍🏫 教師管理區")
     if not st.session_state.is_teacher:
@@ -620,7 +682,7 @@ with st.sidebar:
     st.divider()
     st.caption(f"系統版本：{APP_VERSION}")
 
-# ================= 階段 1：學生登入頁（含姓名確認、音量測試與一鍵全螢幕開始） =================
+# ================= 階段 1：學生登入頁 =================
 if st.session_state.stage == "login":
     settings = load_settings()
     exam_open = settings.get("開放測驗", "TRUE").upper() in ("TRUE", "YES", "1", "是")
