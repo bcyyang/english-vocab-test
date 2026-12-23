@@ -12,7 +12,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v3.4 (2026-12-23)"
+APP_VERSION = "v3.5 (2026-12-23)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -541,6 +541,7 @@ defaults = {
     "correct_count": 0,
     "total_q": 0,
     "submitted_records": [],
+    "review_open_time": None,
     "is_teacher": False
 }
 for k, v in defaults.items():
@@ -626,8 +627,7 @@ def render_student_post_submit_panel():
             parentDoc.removeEventListener('webkitfullscreenchange', parentWin._onFsChange);
         }
         if (parentWin._onBeforeUnload) parentWin.removeEventListener('beforeunload', parentWin._onBeforeUnload);
-        parentDoc.oncontextmenu = null;
-        parentDoc.oncopy = null;
+
         // 交卷或強制交卷後，強制停止並清除所有外層持久化音檔
         if (parentWin._audioObjects) {
             Object.keys(parentWin._audioObjects).forEach(pid => {
@@ -644,6 +644,32 @@ def render_student_post_submit_panel():
         }
         parentWin._audioPlayingFlags = {};
         parentWin._audioFinishedFlags = {};
+
+        // 強化防截圖、防右鍵、防複製與防列印保護
+        parentDoc.oncontextmenu = (e) => e.preventDefault();
+        parentDoc.oncopy = (e) => e.preventDefault();
+        parentDoc.onselectstart = (e) => e.preventDefault();
+
+        if (!parentDoc.getElementById('anti-screenshot-style')) {
+            const style = parentDoc.createElement('style');
+            style.id = 'anti-screenshot-style';
+            style.innerHTML = `
+                @media print { body { display: none !important; } }
+                body { -webkit-user-select: none; user-select: none; }
+            `;
+            parentDoc.head.appendChild(style);
+        }
+
+        if (parentWin._onReviewKeyDown) {
+            parentDoc.removeEventListener('keydown', parentWin._onReviewKeyDown);
+        }
+        parentWin._onReviewKeyDown = (e) => {
+            if (e.key === 'PrintScreen' || (e.ctrlKey && e.key.toLowerCase() === 'p') || (e.ctrlKey && e.key.toLowerCase() === 's')) {
+                e.preventDefault();
+                try { navigator.clipboard.writeText(''); } catch (err) {}
+            }
+        };
+        parentDoc.addEventListener('keydown', parentWin._onReviewKeyDown);
     } catch (e) {}
     </script>
     """, height=10)
@@ -655,18 +681,43 @@ def render_student_post_submit_panel():
     with col2:
         st.metric("答對題數", f"{st.session_state.correct_count} / {st.session_state.total_q}")
 
-    st.info("⏳ 為維持考試公平，答案解析將於全班考完後開放。**請等候老師通知再點擊下方按鈕檢查答案。**")
+    REVIEW_LIMIT_SEC = 300  # 限時 5 分鐘
 
-    if st.button("🔍 檢查答案（全班考完後老師通知再按）", use_container_width=True):
-        load_settings.clear()
-        cur_settings = load_settings()
-        show_ans = cur_settings.get("開放檢討答案", "FALSE").upper() in ("TRUE", "YES", "1", "是")
-        if show_ans:
+    if st.session_state.review_open_time is not None:
+        elapsed_rev = (datetime.now(TZ) - st.session_state.review_open_time).total_seconds()
+        rem_rev = max(0, int(REVIEW_LIMIT_SEC - elapsed_rev))
+        if rem_rev <= 0:
+            st.warning("⏰ 檢討答案時間已結束（限時 5 分鐘）。")
+        else:
+            m_rev, s_rev = divmod(rem_rev, 60)
+            st.caption(f"⏳ 檢討答案剩餘時間：**{m_rev}:{s_rev:02d}**")
             st.subheader("📋 作答結果與正確答案")
             df_res = pd.DataFrame(st.session_state.submitted_records)
             st.dataframe(df_res, use_container_width=True, hide_index=True)
-        else:
-            st.warning("🔒 老師尚未開放檢討答案，請稍後等候老師通知。")
+
+            # 倒數結束自動刷新隱藏答案
+            components.html(f"""
+            <script>
+            (function() {{
+                const parentWin = window.parent;
+                const parentDoc = window.parent.document;
+                if (parentWin._reviewCountdownTimer) clearTimeout(parentWin._reviewCountdownTimer);
+                parentWin._reviewCountdownTimer = setTimeout(() => {{
+                    parentWin.location.reload();
+                }}, {rem_rev * 1000});
+            }})();
+            </script>
+            """, height=0)
+    else:
+        if st.button("🔍 檢查答案", use_container_width=True):
+            load_settings.clear()
+            cur_settings = load_settings()
+            show_ans = cur_settings.get("開放檢討答案", "FALSE").upper() in ("TRUE", "YES", "1", "是")
+            if show_ans:
+                st.session_state.review_open_time = datetime.now(TZ)
+                st.rerun()
+            else:
+                st.warning("🔒 老師尚未開放檢討答案。")
 
 # ================= 階段 0：老師管理後台 =================
 with st.sidebar:
