@@ -10,7 +10,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v2.2 (2026-12-23)"
+APP_VERSION = "v2.3 (2026-12-23)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -342,7 +342,7 @@ def render_student_post_submit_panel():
         parentDoc.oncopy = null;
     } catch (e) {}
     </script>
-    """, height=0)
+    """, height=10)
 
     st.success(f"🎉 已完成交卷！（狀態：{st.session_state.submit_reason}）")
     col1, col2 = st.columns(2)
@@ -478,7 +478,6 @@ if st.session_state.stage == "login":
             f"* **姓名：** {ps['name']}"
         )
 
-        # 隱藏的 Streamlit 觸發按鈕（給 JS 在進入全螢幕的同時點擊）
         if st.button("START_EXAM_TRIGGER", key="hidden_start_btn"):
             try:
                 raw_rows = load_sheet_data(bank_sheet)
@@ -588,7 +587,7 @@ elif st.session_state.stage == "quiz":
     if st.session_state.violations > 0:
         st.error(f"⚠️ 目前已累計違規：{st.session_state.violations} / {MAX_VIOLATIONS} 次（滿 {MAX_VIOLATIONS} 次將自動強制交卷）")
 
-    # 注意：height=0，計時器與全螢幕按鈕改由 JS 固定浮動在瀏覽器視窗右上角，不隨畫面捲動
+    # height=10，確保瀏覽器 100% 會載入並執行此段腳本
     anti_cheat_js = f"""
     <script>
     const parentDoc = window.parent.document;
@@ -625,9 +624,9 @@ elif st.session_state.stage == "quiz":
     hideTriggerButtons();
     setInterval(hideTriggerButtons, 800);
 
-    // 嘗試進入全螢幕（獨立函式）
+    // 嘗試進入全螢幕（必須由使用者真實點擊按鈕才會 100% 通過瀏覽器權限檢查）
     parentWin._enterExamFullscreen = function() {{
-        parentWin._lastViolationTime = Date.now() + 2000;  // 防止剛拉回全螢幕就誤觸警告
+        parentWin._lastViolationTime = Date.now() + 2000;
         const docEl = parentDoc.documentElement;
         try {{
             if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) {{
@@ -640,31 +639,31 @@ elif st.session_state.stage == "quiz":
         }} catch (err) {{}}
     }};
 
-    // 建立固定在右上角、不隨捲動消失的計時條與全螢幕按鈕
+    // 建立固定在右上角（top: 56px 避開 Streamlit 工具列）、不隨捲動消失的計時條與全螢幕按鈕
     let hud = parentDoc.getElementById('fixed-exam-hud');
     if (!hud) {{
         hud = parentDoc.createElement('div');
         hud.id = 'fixed-exam-hud';
         hud.style.cssText = `
             position: fixed;
-            top: 12px;
+            top: 56px;
             right: 16px;
-            z-index: 99999;
+            z-index: 999999;
             background: #fff3cd;
             border: 2px solid #ffe69c;
             border-radius: 10px;
-            padding: 8px 12px;
-            box-shadow: 0 4px 12px rgba(0,0,0,0.18);
+            padding: 8px 14px;
+            box-shadow: 0 4px 14px rgba(0,0,0,0.2);
             display: flex;
             align-items: center;
             gap: 10px;
             font-family: -apple-system, BlinkMacSystemFont, 'Microsoft JhengHei', sans-serif;
         `;
         hud.innerHTML = `
-            <span id="hud-timer-text" style="font-size:15px; font-weight:bold; color:#664d03; white-space:nowrap;">⏳ 計算中...</span>
+            <span id="hud-timer-text" style="font-size:16px; font-weight:bold; color:#664d03; white-space:nowrap;">⏳ 計算中...</span>
             <button id="hud-fs-btn" type="button" style="
                 background:#0d6efd; color:#fff; border:none;
-                padding:5px 10px; border-radius:6px; font-size:13px;
+                padding:6px 12px; border-radius:6px; font-size:14px;
                 font-weight:bold; cursor:pointer; white-space:nowrap;">
                 🖥️ 回到全螢幕
             </button>
@@ -723,7 +722,7 @@ elif st.session_state.stage == "quiz":
         renderTimer();
     }}, 1000);
 
-    // 違規回報函式：使用原生 alert()，按確定後立刻嘗試自動拉回全螢幕
+    // 違規回報函式：使用原生 alert()，保證不卡畫面
     parentWin._reportViolation = function() {{
         const now = Date.now();
         if (parentWin._lastViolationTime && (now < parentWin._lastViolationTime)) return;
@@ -736,10 +735,7 @@ elif st.session_state.stage == "quiz":
             parentWin.alert(`⚠️ 警告：偵測到切出畫面／退出全螢幕！\\n目前違規次數：${{c}} / ${{maxV}} 次\\n已達上限，系統將自動強制交卷！`);
             clickHiddenButton('VIOLATION_TRIGGER');
         }} else {{
-            parentWin.alert(`⚠️ 警告：偵測到切出畫面／退出全螢幕！\\n目前違規次數：${{c}} / ${{maxV}} 次\\n滿 ${{maxV}} 次系統將自動強制交卷！\\n\\n按「確定」後將嘗試回到全螢幕。`);
-            // 按下確定後立即嘗試拉回全螢幕
-            parentWin._enterExamFullscreen();
-            setTimeout(updateHudFsBtn, 300);
+            parentWin.alert(`⚠️ 警告：偵測到切出畫面／退出全螢幕！\\n目前違規次數：${{c}} / ${{maxV}} 次\\n滿 ${{maxV}} 次系統將自動強制交卷！\\n\\n👉 請點選畫面右上角的藍色「🖥️ 回到全螢幕」按鈕繼續作答。`);
             clickHiddenButton('VIOLATION_TRIGGER');
         }}
     }};
@@ -771,7 +767,7 @@ elif st.session_state.stage == "quiz":
     parentDoc.oncopy = (e) => e.preventDefault();
     </script>
     """
-    components.html(anti_cheat_js, height=0)
+    components.html(anti_cheat_js, height=10)
 
     for sec in st.session_state.exam_sections:
         st.divider()
