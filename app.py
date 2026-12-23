@@ -10,7 +10,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v2.7 (2026-12-23)"
+APP_VERSION = "v2.9 (2026-12-23)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -22,7 +22,7 @@ st.set_page_config(
 TZ = pytz.timezone('Asia/Taipei')
 SPREADSHEET_ID = "1dtHgGX83k91_9dB4VS_qa7BoqJyN2ajmzAdDu0uKBiA"
 MAX_VIOLATIONS = 3   # 允許切出畫面／跳轉／退出全螢幕最大次數
-MAX_AUDIO_PLAYS = 2  # 每個聽力大題最多可播放次數（1 = 只能播一次，2 = 兩次）
+MAX_AUDIO_PLAYS = 1  # 每個聽力大題最多可播放次數（1 = 只能播一次）
 
 st.markdown("""
     <style>
@@ -66,7 +66,7 @@ def normalize_gdrive_url(url: str, mode="download") -> str:
 
     if file_id:
         if mode == "image":
-            return f"https://drive.google.com/uc?export=view&id={file_id}"
+            return f"https://drive.google.com/thumbnail?id={file_id}&sz=w1000"
         return f"https://drive.google.com/uc?export=download&id={file_id}"
     return url
 
@@ -76,33 +76,115 @@ def is_audio_link(text: str) -> bool:
         return False
     return any(ext in t for ext in [".mp3", ".m4a", ".wav", ".ogg", ".aac"]) or "drive.google.com" in t
 
-def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 2):
-    """自訂防作弊聽力播放器：禁止拉進度條、禁止暫停、禁止下載、限制播放次數（跨 rerun 記憶）"""
+def render_sound_test_widget():
+    """登入頁專用：內建瀏覽器合成提示音的耳機／音量測試工具（免上傳測試音檔、支援跨頁記憶音量）"""
+    html = """
+    <div style="
+        background:#eef6ff; border:1px solid #b6d4fe; border-radius:10px;
+        padding:12px 16px; margin-bottom:6px;
+        display:flex; align-items:center; flex-wrap:wrap; gap:12px;
+        font-family:-apple-system,BlinkMacSystemFont,'Microsoft JhengHei',sans-serif;">
+        <button id="test-sound-btn" type="button" style="
+            background:#0d6efd; color:#fff; border:none; border-radius:8px;
+            padding:8px 14px; font-size:14px; font-weight:bold; cursor:pointer;
+            white-space:nowrap;">
+            🎧 播放測試音效
+        </button>
+        <div style="display:flex; align-items:center; gap:8px; flex:1; min-width:170px;">
+            <span style="font-size:14px; color:#084298; font-weight:bold; white-space:nowrap;">🔊 音量</span>
+            <input id="test-vol-slider" type="range" min="0" max="1" step="0.05" value="0.8" style="flex:1; cursor:pointer;">
+            <span id="test-vol-val" style="font-size:13px; color:#084298; font-weight:bold; width:38px; text-align:right;">80%</span>
+        </div>
+        <span id="test-sound-status" style="font-size:12px; color:#495057;">請確認耳機有聲音再開始作答</span>
+    </div>
+    <script>
+    (function() {
+        const parentWin = window.parent;
+        if (parentWin._examVolume === undefined) parentWin._examVolume = 0.8;
+
+        const btn = document.getElementById("test-sound-btn");
+        const slider = document.getElementById("test-vol-slider");
+        const valText = document.getElementById("test-vol-val");
+        const status = document.getElementById("test-sound-status");
+
+        slider.value = parentWin._examVolume;
+        valText.innerText = Math.round(parentWin._examVolume * 100) + "%";
+
+        slider.addEventListener("input", () => {
+            const v = parseFloat(slider.value);
+            parentWin._examVolume = v;
+            valText.innerText = Math.round(v * 100) + "%";
+        });
+
+        btn.addEventListener("click", () => {
+            try {
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                const ctx = new AudioCtx();
+                const vol = parseFloat(slider.value);
+                const now = ctx.currentTime;
+
+                // 播放三段柔和提示音（Do-Mi-Sol）讓學生測試耳機與音量
+                const notes = [523.25, 659.25, 783.99];
+                notes.forEach((freq, i) => {
+                    const osc = ctx.createOscillator();
+                    const gain = ctx.createGain();
+                    osc.type = "sine";
+                    osc.frequency.setValueAtTime(freq, now + i * 0.22);
+                    gain.gain.setValueAtTime(0.001, now + i * 0.22);
+                    gain.gain.linearRampToValueAtTime(Math.max(0.001, vol * 0.35), now + i * 0.22 + 0.03);
+                    gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.22 + 0.2);
+                    osc.connect(gain);
+                    gain.connect(ctx.destination);
+                    osc.start(now + i * 0.22);
+                    osc.stop(now + i * 0.22 + 0.22);
+                });
+                status.innerText = "✅ 已播放測試音！若沒聽到請檢查耳機插孔與電腦音量";
+                status.style.color = "#198754";
+            } catch (e) {
+                status.innerText = "⚠️ 瀏覽器無法播放測試音，請檢查裝置音效設定";
+                status.style.color = "#b02a37";
+            }
+        });
+    })();
+    </script>
+    """
+    components.html(html, height=74)
+
+def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 1):
+    """自訂防作弊聽力播放器：禁止拉進度條、禁止暫停、禁止下載、限制播放次數，並內建即時音量調整滑桿"""
     norm_url = normalize_gdrive_url(audio_url, mode="download")
     html = f"""
     <div style="
         background:#f0f4f8; border:1px solid #cbd5e1; border-radius:10px;
-        padding:12px 16px; display:flex; align-items:center; gap:12px;
+        padding:12px 16px; display:flex; flex-direction:column; gap:8px;
         font-family:-apple-system,BlinkMacSystemFont,'Microsoft JhengHei',sans-serif;"
         oncontextmenu="return false;">
-        <button id="btn-{player_id}" type="button" style="
-            background:#0d6efd; color:#fff; border:none; border-radius:8px;
-            padding:8px 16px; font-size:14px; font-weight:bold; cursor:pointer;
-            white-space:nowrap; min-width:130px;">
-            ▶️ 播放音檔
-        </button>
-        <div style="flex:1; background:#dee2e6; height:10px; border-radius:5px; overflow:hidden;">
-            <div id="bar-{player_id}" style="width:0%; height:100%; background:#0d6efd; transition:width 0.2s linear;"></div>
+        <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+            <button id="btn-{player_id}" type="button" style="
+                background:#0d6efd; color:#fff; border:none; border-radius:8px;
+                padding:8px 16px; font-size:14px; font-weight:bold; cursor:pointer;
+                white-space:nowrap; min-width:130px;">
+                ▶️ 播放音檔
+            </button>
+            <div style="flex:1; min-width:120px; background:#dee2e6; height:10px; border-radius:5px; overflow:hidden;">
+                <div id="bar-{player_id}" style="width:0%; height:100%; background:#0d6efd; transition:width 0.2s linear;"></div>
+            </div>
+            <span id="info-{player_id}" style="font-size:13px; color:#334155; font-weight:bold; white-space:nowrap;">
+                剩餘次數：--/{max_plays}
+            </span>
         </div>
-        <span id="info-{player_id}" style="font-size:13px; color:#334155; font-weight:bold; white-space:nowrap;">
-            剩餘次數：--/{max_plays}
-        </span>
+        <div style="display:flex; align-items:center; gap:8px;">
+            <span style="font-size:13px; color:#334155; font-weight:bold; white-space:nowrap;">🔊 音量調整</span>
+            <input id="vol-{player_id}" type="range" min="0" max="1" step="0.05" value="0.8" style="width:180px; cursor:pointer;">
+            <span id="volval-{player_id}" style="font-size:12px; color:#475569; font-weight:bold; width:36px;">80%</span>
+        </div>
         <audio id="aud-{player_id}" src="{norm_url}" preload="metadata" style="display:none;"></audio>
     </div>
     <script>
     (function() {{
         const parentWin = window.parent;
         if (!parentWin._audioPlayCounts) parentWin._audioPlayCounts = {{}};
+        if (parentWin._examVolume === undefined) parentWin._examVolume = 0.8;
 
         const pid = "{player_id}";
         const maxPlays = {max_plays};
@@ -114,6 +196,20 @@ def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 
         const bar = document.getElementById("bar-" + pid);
         const info = document.getElementById("info-" + pid);
         const aud = document.getElementById("aud-" + pid);
+        const volSlider = document.getElementById("vol-" + pid);
+        const volVal = document.getElementById("volval-" + pid);
+
+        // 同步在登入頁測試好的音量
+        aud.volume = parentWin._examVolume;
+        volSlider.value = parentWin._examVolume;
+        volVal.innerText = Math.round(parentWin._examVolume * 100) + "%";
+
+        volSlider.addEventListener("input", () => {{
+            const v = parseFloat(volSlider.value);
+            parentWin._examVolume = v;
+            aud.volume = v;
+            volVal.innerText = Math.round(v * 100) + "%";
+        }});
 
         function updateUI(isPlaying) {{
             const used = parentWin._audioPlayCounts[pid];
@@ -140,7 +236,6 @@ def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 
             }}
         }}
 
-        // 防止透過開發者工具快轉或倒退
         let lastTime = 0;
         aud.addEventListener("timeupdate", () => {{
             if (!aud.seeking && aud.currentTime > lastTime && aud.currentTime - lastTime < 2) {{
@@ -164,10 +259,10 @@ def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 
             parentWin._audioPlayCounts[pid] = used + 1;
             lastTime = 0;
             aud.currentTime = 0;
+            aud.volume = parentWin._examVolume;
             aud.play().then(() => {{
                 updateUI(true);
             }}).catch(() => {{
-                // 若播放失敗（例如檔案尚未開放共用）不扣次數
                 parentWin._audioPlayCounts[pid] = used;
                 btn.innerText = "⚠️ 無法播放";
                 btn.disabled = false;
@@ -179,7 +274,7 @@ def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 
     }})();
     </script>
     """
-    components.html(html, height=72)
+    components.html(html, height=106)
 
 # ================= Google Sheets 連線與快取 =================
 @st.cache_resource
@@ -303,7 +398,6 @@ def build_exam_sections(raw_rows):
 
         img_url = str(row.get("圖片網址", "")).strip()
 
-        # 讀取 A/B/C/D 選項
         opt_dict = {}
         for letter in ["A", "B", "C", "D"]:
             val = str(row.get(f"選項{letter}", "")).strip()
@@ -316,9 +410,8 @@ def build_exam_sections(raw_rows):
             correct_text = str(row.get("正解", "")).strip()
 
         options_list = list(opt_dict.values())
-        random.shuffle(options_list)  # 只打亂選項順序，不打亂題號！
+        random.shuffle(options_list)
 
-        # 讀取配分（預設 1 分）
         pts_raw = str(row.get("配分", "")).strip()
         try:
             pts = float(pts_raw) if pts_raw else 1.0
@@ -527,7 +620,7 @@ with st.sidebar:
     st.divider()
     st.caption(f"系統版本：{APP_VERSION}")
 
-# ================= 階段 1：學生登入頁（含姓名確認與一鍵全螢幕開始） =================
+# ================= 階段 1：學生登入頁（含姓名確認、音量測試與一鍵全螢幕開始） =================
 if st.session_state.stage == "login":
     settings = load_settings()
     exam_open = settings.get("開放測驗", "TRUE").upper() in ("TRUE", "YES", "1", "是")
@@ -543,9 +636,9 @@ if st.session_state.stage == "login":
         st.warning("🔒 目前尚未開放測驗，請等候老師宣布開始。")
         st.stop()
 
-    st.caption(f"作答限時：**{duration_min} 分鐘** ｜ 本次測驗包含聽力播放，**請先確認已戴上耳機並測試音量**。")
+    st.caption(f"作答限時：**{duration_min} 分鐘** ｜ 本次測驗包含聽力播放，**請先戴上耳機並點擊下方測試音量**。")
+    render_sound_test_widget()
 
-    # --- 步驟 1：尚未查詢學號 ---
     if st.session_state.pending_student is None:
         with st.form("login_form"):
             sid_input = st.text_input("請輸入學號（例如 U1321051）").strip().upper()
@@ -573,7 +666,6 @@ if st.session_state.stage == "login":
                     }
                     st.rerun()
 
-    # --- 步驟 2：顯示姓名供學生確認，並直接進入全螢幕開始測驗 ---
     else:
         ps = st.session_state.pending_student
         st.info(
@@ -676,19 +768,16 @@ elif st.session_state.stage == "quiz":
     elapsed = (datetime.now(TZ) - st.session_state.start_time).total_seconds()
     remaining_sec = max(0, int(st.session_state.duration_min * 60 - elapsed))
 
-    # 隱藏觸發按鈕：切出畫面／跳轉／退出全螢幕違規交卷
     if st.button("VIOLATION_TRIGGER", key="hidden_violation_btn"):
         st.session_state.violations += 1
         if st.session_state.violations >= MAX_VIOLATIONS:
             grade_and_submit(reason=f"⚠️ 切出畫面/退出全螢幕達 {MAX_VIOLATIONS} 次強制交卷")
             st.rerun()
 
-    # 隱藏觸發按鈕：時間到強制自動交卷
     if st.button("TIMEUP_TRIGGER", key="hidden_timeup_btn"):
         grade_and_submit(reason="⏰ 時間到自動交卷")
         st.rerun()
 
-    # 畫面最上方固定顯示累計違規提示條（作為靜態雙重保險）
     if st.session_state.violations > 0:
         st.error(f"⚠️ 目前已累計違規：{st.session_state.violations} / {MAX_VIOLATIONS} 次（滿 {MAX_VIOLATIONS} 次將自動強制交卷）")
 
@@ -698,10 +787,7 @@ elif st.session_state.stage == "quiz":
     const parentWin = window.parent;
     const maxV = {MAX_VIOLATIONS};
 
-    // 清除任何殘留的舊版 overlay
     parentDoc.querySelectorAll('#cheat-warning-overlay').forEach(el => el.remove());
-
-    // 每次 rerun 同步後端違規次數
     parentWin._currentViolations = {st.session_state.violations};
 
     function clickHiddenButton(keyword) {{
@@ -728,7 +814,6 @@ elif st.session_state.stage == "quiz":
     hideTriggerButtons();
     setInterval(hideTriggerButtons, 800);
 
-    // 進入全螢幕函式（供右上角手動按鈕使用）
     parentWin._enterExamFullscreen = function() {{
         parentWin._lastViolationTime = Date.now() + 3000;
         const docEl = parentDoc.documentElement;
@@ -743,7 +828,6 @@ elif st.session_state.stage == "quiz":
         }} catch (err) {{}}
     }};
 
-    // 建立固定在右上角（top: 56px 避開 Streamlit 工具列）、不隨捲動消失的計時＋違規警語列
     let hud = parentDoc.getElementById('fixed-exam-hud');
     if (!hud) {{
         hud = parentDoc.createElement('div');
@@ -784,7 +868,6 @@ elif st.session_state.stage == "quiz":
     const hudViolationBadge = parentDoc.getElementById('hud-violation-badge');
     const hudFsBtn = parentDoc.getElementById('hud-fs-btn');
 
-    // 即時更新固定顯示在螢幕上的違規警語徽章
     function updateHudViolationBadge() {{
         if (!hudViolationBadge) return;
         const c = parentWin._currentViolations || 0;
@@ -818,7 +901,6 @@ elif st.session_state.stage == "quiz":
     }}
     updateHudFsBtn();
 
-    // 倒數計時器（掛在 parentWin 防止重複）
     if (parentWin._examCountdown) clearInterval(parentWin._examCountdown);
     let remaining = {remaining_sec};
     function renderTimer() {{
@@ -848,11 +930,8 @@ elif st.session_state.stage == "quiz":
         renderTimer();
     }}, 1000);
 
-    // 違規鎖定遮罩（v2.5：原生直接呼叫 requestFullscreen + 延遲 600ms 才更新後端）
     parentWin._showViolationLock = function(count) {{
         if (parentDoc.getElementById('fs-lock-overlay')) return;
-
-        // 立刻更新右上角的固定違規警語
         updateHudViolationBadge();
 
         const isFinal = (count >= maxV);
@@ -904,10 +983,7 @@ elif st.session_state.stage == "quiz":
 
         const confirmBtn = parentDoc.getElementById('fs-lock-confirm-btn');
         confirmBtn.onclick = () => {{
-            // 1. 給予 3 秒冷卻保護，防止切回全螢幕時誤觸連扣
             parentWin._lastViolationTime = Date.now() + 3000;
-
-            // 2. 如果是違規未滿上限，直接在本次真實點擊的第一行「原生呼叫」全螢幕
             if (!isFinal) {{
                 try {{
                     const docEl = parentDoc.documentElement;
@@ -920,12 +996,8 @@ elif st.session_state.stage == "quiz":
                     }}
                 }} catch (err) {{}}
             }}
-
-            // 3. 徹底移除遮罩，保證絕對不會卡住畫面
             parentDoc.querySelectorAll('#fs-lock-overlay').forEach(el => el.remove());
             setTimeout(updateHudFsBtn, 300);
-
-            // 4. 延遲 600ms（等全螢幕完全切換穩定後）再通知後端紀錄違規次數
             setTimeout(() => {{
                 clickHiddenButton('VIOLATION_TRIGGER');
             }}, 600);
@@ -934,16 +1006,13 @@ elif st.session_state.stage == "quiz":
 
     parentWin._reportViolation = function() {{
         if (parentDoc.getElementById('fs-lock-overlay')) return;
-
         const now = Date.now();
         if (parentWin._lastViolationTime && (now < parentWin._lastViolationTime)) return;
         parentWin._lastViolationTime = now + 2500;
-
         parentWin._currentViolations = (parentWin._currentViolations || 0) + 1;
         parentWin._showViolationLock(parentWin._currentViolations);
     }};
 
-    // 每次先清除舊的監聽器，再重新綁定最新的
     if (parentWin._onVisChange) parentDoc.removeEventListener('visibilitychange', parentWin._onVisChange);
     if (parentWin._onBlur) parentWin.removeEventListener('blur', parentWin._onBlur);
     if (parentWin._onFsChange) {{
@@ -977,7 +1046,7 @@ elif st.session_state.stage == "quiz":
         st.subheader(f"📌 {sec['sec_name']}")
 
         if sec.get("audio_url"):
-            st.caption(f"🎧 請點擊下方按鈕聆聽音檔（限播 **{MAX_AUDIO_PLAYS} 次**，播放中無法暫停或拉進度條）：")
+            st.caption(f"🎧 請點擊下方按鈕聆聽音檔（限播 **{MAX_AUDIO_PLAYS} 次**，播放中無法暫停或拉進度條，可隨時調整下方音量）：")
             render_locked_audio_player(sec["audio_url"], player_id=f"sec_{sec['sec_id']}", max_plays=MAX_AUDIO_PLAYS)
 
         for q in sec["questions"]:
