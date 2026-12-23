@@ -12,7 +12,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v3.2 (2026-12-23)"
+APP_VERSION = "v3.3 (2026-12-23)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -497,7 +497,10 @@ def build_exam_sections(raw_rows):
             correct_text = str(row.get("正解", "")).strip()
 
         options_list = list(opt_dict.values())
-        random.shuffle(options_list)
+        # 若選項內容本身就是 A/B/C/D（或 (A)/(B)/(C)/(D)），固定照順序排列不打亂
+        normalized_opts = [re.sub(r"[\s()（）\[\].．、]", "", o).upper() for o in options_list]
+        if normalized_opts != ["A", "B", "C", "D"][:len(normalized_opts)]:
+            random.shuffle(options_list)
 
         pts_raw = str(row.get("配分", "")).strip()
         try:
