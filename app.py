@@ -12,7 +12,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v3.3 (2026-12-23)"
+APP_VERSION = "v3.4 (2026-12-23)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -628,6 +628,22 @@ def render_student_post_submit_panel():
         if (parentWin._onBeforeUnload) parentWin.removeEventListener('beforeunload', parentWin._onBeforeUnload);
         parentDoc.oncontextmenu = null;
         parentDoc.oncopy = null;
+        // 交卷或強制交卷後，強制停止並清除所有外層持久化音檔
+        if (parentWin._audioObjects) {
+            Object.keys(parentWin._audioObjects).forEach(pid => {
+                const a = parentWin._audioObjects[pid];
+                if (a) {
+                    try {
+                        a.pause();
+                        a.currentTime = 0;
+                        a.src = "";
+                    } catch (err) {}
+                }
+            });
+            parentWin._audioObjects = {};
+        }
+        parentWin._audioPlayingFlags = {};
+        parentWin._audioFinishedFlags = {};
     } catch (e) {}
     </script>
     """, height=10)
