@@ -312,8 +312,28 @@ def grade_and_submit(reason="正常交卷"):
     st.session_state.submitted_records = detail_logs
     st.session_state.stage = "done"
 
-# ================= 交卷後面板（零背景輪詢） =================
+# ================= 交卷後面板（自動清除殘留彈窗＋解除監聽） =================
 def render_student_post_submit_panel():
+    # 一進入交卷完成頁，立刻清除所有殘留警告彈窗並解除防作弊監聽
+    components.html("""
+    <script>
+    try {
+        const parentDoc = window.parent.document;
+        const parentWin = window.parent;
+        parentDoc.querySelectorAll('#cheat-warning-overlay').forEach(el => el.remove());
+        if (parentWin._onVisChange) parentDoc.removeEventListener('visibilitychange', parentWin._onVisChange);
+        if (parentWin._onBlur) parentWin.removeEventListener('blur', parentWin._onBlur);
+        if (parentWin._onFsChange) {
+            parentDoc.removeEventListener('fullscreenchange', parentWin._onFsChange);
+            parentDoc.removeEventListener('webkitfullscreenchange', parentWin._onFsChange);
+        }
+        if (parentWin._onBeforeUnload) parentWin.removeEventListener('beforeunload', parentWin._onBeforeUnload);
+        parentDoc.oncontextmenu = null;
+        parentDoc.oncopy = null;
+    } catch (e) {}
+    </script>
+    """, height=0)
+
     st.success(f"🎉 已完成交卷！（狀態：{st.session_state.submit_reason}）")
     col1, col2 = st.columns(2)
     with col1:
@@ -632,10 +652,9 @@ elif st.session_state.stage == "quiz":
         updateFsBtnText();
     }}
 
-    // 固定在螢幕正中央的警告彈窗（直接移除 DOM＋重設冷卻防誤觸）
+    // 固定在螢幕正中央的警告彈窗（用 querySelectorAll 清除所有殘留彈窗，防止多層疊加）
     parentWin._showCenterWarning = function(count, maxCount) {{
-        const oldOv = parentDoc.getElementById('cheat-warning-overlay');
-        if (oldOv) oldOv.remove();
+        parentDoc.querySelectorAll('#cheat-warning-overlay').forEach(el => el.remove());
 
         const overlay = parentDoc.createElement('div');
         overlay.id = 'cheat-warning-overlay';
@@ -676,7 +695,7 @@ elif st.session_state.stage == "quiz":
                 </div>
                 ${{isFinal ? '' : `
                 <button id="cheat-dismiss-btn" type="button"
-                    onclick="var ov=document.getElementById('cheat-warning-overlay'); if(ov) ov.remove();"
+                    onclick="document.querySelectorAll('#cheat-warning-overlay').forEach(function(el){{ el.remove(); }});"
                     style="
                         background: #dc3545; color: #fff; border: none;
                         padding: 12px 24px; border-radius: 8px;
@@ -696,9 +715,8 @@ elif st.session_state.stage == "quiz":
                 // 1. 先上鎖並重設冷卻時間，避免「重新進入全螢幕」瞬間又誤觸發警告
                 parentWin._lastViolationTime = Date.now() + 1500;
 
-                // 2. 直接將整個警告彈窗從畫面上移除，保證絕對消失不卡住
-                const ov = parentDoc.getElementById('cheat-warning-overlay');
-                if (ov) ov.remove();
+                // 2. 用 querySelectorAll 清除畫面上所有可能殘留的警告彈窗
+                parentDoc.querySelectorAll('#cheat-warning-overlay').forEach(el => el.remove());
 
                 // 3. 拉回全螢幕
                 try {{
