@@ -78,7 +78,8 @@ def get_gsheet_client():
     return gspread.authorize(creds)
 
 def get_spreadsheet():
-    client.open_by_key("1dtHgGX83k91_9dB4VS_qa7BoqJyN2ajmzAdDu0uKBiA")
+    client = get_gsheet_client()
+    return client.open_by_key("1dtHgGX83k91_9dB4VS_qa7BoqJyN2ajmzAdDu0uKBiA")
 
 @st.cache_data(ttl=60)
 def list_bank_sheets():
