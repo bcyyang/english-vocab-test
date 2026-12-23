@@ -18,7 +18,7 @@ st.set_page_config(
 )
 
 TZ = pytz.timezone('Asia/Taipei')
-SHEET_NAME = "大一英文線上單字測驗"  # 請確認與您的 Google 試算表名稱一致
+SPREADSHEET_ID = "1dtHgGX83k91_9dB4VS_qa7BoqJyN2ajmzAdDu0uKBiA"
 MAX_VIOLATIONS = 3  # 允許切出畫面最大次數
 
 st.markdown("""
@@ -79,7 +79,7 @@ def get_gsheet_client():
 
 def get_spreadsheet():
     client = get_gsheet_client()
-    return client.open_by_key("1dtHgGX83k91_9dB4VS_qa7BoqJyN2ajmzAdDu0uKBiA")
+    return client.open_by_key(SPREADSHEET_ID)
 
 @st.cache_data(ttl=60)
 def list_bank_sheets():
@@ -88,6 +88,14 @@ def list_bank_sheets():
     titles = [ws.title for ws in sh.worksheets()]
     banks = [t for t in titles if "題庫" in t]
     return banks if banks else ["題庫"]
+
+@st.cache_data(ttl=60)
+def list_roster_sheets():
+    """自動掃描所有包含『名單』的工作表名稱，供老師後台切換班級"""
+    sh = get_spreadsheet()
+    titles = [ws.title for ws in sh.worksheets()]
+    rosters = [t for t in titles if "名單" in t]
+    return rosters if rosters else ["名單_華文一甲"]
 
 @st.cache_data(ttl=60)
 def load_sheet_data(worksheet_name):
@@ -206,8 +214,8 @@ def build_exam_sections(raw_rows):
             "q_idx": global_idx,
             "q_num": str(row.get("題號", global_idx + 1)).strip(),
             "prompt": str(row.get("題目內容", "")).strip(),
-            "passage": passage_text,   # 若本題帶有新文章，會在該題上方顯示閱讀框
-            "image_url": img_url,      # 若本題帶有圖片網址，會在該題上方顯示圖片
+            "passage": passage_text,
+            "image_url": img_url,
             "options": options_list,
             "correct_text": correct_text,
             "points": pts
@@ -226,7 +234,7 @@ defaults = {
     "exam_sections": [],
     "user_answers": {},
     "start_time": None,
-    "duration_min": 50,
+    "duration_min": 60,
     "violations": 0,
     "submit_reason": "",
     "score": 0,
@@ -339,14 +347,20 @@ with st.sidebar:
     else:
         st.success("已登入教師模式")
         cur_set = load_settings()
+        
+        roster_list = list_roster_sheets()
+        cur_roster = cur_set.get("目前名單分頁", roster_list[0])
+        roster_idx = roster_list.index(cur_roster) if cur_roster in roster_list else 0
+
         bank_list = list_bank_sheets()
         cur_bank = cur_set.get("目前題庫分頁", bank_list[0])
         bank_idx = bank_list.index(cur_bank) if cur_bank in bank_list else 0
 
         with st.form("teacher_ctrl_form"):
+            sel_roster = st.selectbox("切換本次班級名單", roster_list, index=roster_idx)
             sel_bank = st.selectbox("切換本次題庫分頁", bank_list, index=bank_idx)
-            sel_title = st.text_input("測驗名稱（寫入成績紀錄用）", value=cur_set.get("測驗名稱", "期中考"))
-            sel_dur = st.number_input("作答時間（分鐘）", min_value=1, max_value=180, value=int(cur_set.get("測驗時間_分鐘", "50")))
+            sel_title = st.text_input("測驗名稱（寫入成績紀錄用）", value=cur_set.get("測驗名稱", "115-1 期末考"))
+            sel_dur = st.number_input("作答時間（分鐘）", min_value=1, max_value=180, value=int(cur_set.get("測驗時間_分鐘", "60")))
             sel_open = st.checkbox("開放學生登入作答", value=cur_set.get("開放測驗", "TRUE").upper() in ("TRUE", "YES", "1", "是"))
             sel_review = st.checkbox("開放學生檢討答案", value=cur_set.get("開放檢討答案", "FALSE").upper() in ("TRUE", "YES", "1", "是"))
             save_btn = st.form_submit_button("💾 儲存設定並立即套用", use_container_width=True)
@@ -354,6 +368,7 @@ with st.sidebar:
         if save_btn:
             try:
                 update_setting_in_sheet({
+                    "目前名單分頁": sel_roster,
                     "目前題庫分頁": sel_bank,
                     "測驗名稱": sel_title.strip() or sel_bank,
                     "測驗時間_分鐘": str(sel_dur),
@@ -377,8 +392,9 @@ if st.session_state.stage == "login":
     settings = load_settings()
     exam_open = settings.get("開放測驗", "TRUE").upper() in ("TRUE", "YES", "1", "是")
     exam_title = settings.get("測驗名稱", "大一英文線上測驗")
+    roster_sheet = settings.get("目前名單分頁", list_roster_sheets()[0])
     bank_sheet = settings.get("目前題庫分頁", list_bank_sheets()[0])
-    duration_min = int(settings.get("測驗時間_分鐘", "50"))
+    duration_min = int(settings.get("測驗時間_分鐘", "60"))
 
     st.title(f"📝 {exam_title}")
 
@@ -396,11 +412,16 @@ if st.session_state.stage == "login":
         if not sid_input:
             st.error("請輸入學號！")
         else:
-            roster = load_sheet_data("學生名單")
+            try:
+                roster = load_sheet_data(roster_sheet)
+            except Exception as e:
+                st.error(f"讀取名單「{roster_sheet}」失敗，請通知老師檢查試算表分頁名稱。({e})")
+                st.stop()
+
             student_row = next((r for r in roster if str(r.get("學號", "")).strip().upper() == sid_input), None)
 
             if not student_row:
-                st.error("找不到此學號，請確認是否輸入正確或舉手告知老師。")
+                st.error(f"在「{roster_sheet}」中找不到此學號，請確認是否輸入正確或舉手告知老師。")
             else:
                 try:
                     raw_rows = load_sheet_data(bank_sheet)
@@ -414,7 +435,7 @@ if st.session_state.stage == "login":
                     sections = build_exam_sections(raw_rows)
                     st.session_state.student_id = sid_input
                     st.session_state.student_name = str(student_row.get("姓名", "")).strip()
-                    st.session_state.class_name = str(student_row.get("班級", "")).strip()
+                    st.session_state.class_name = str(student_row.get("班級", roster_sheet.replace("名單_", ""))).strip()
                     st.session_state.exam_title = exam_title
                     st.session_state.exam_sections = sections
                     st.session_state.user_answers = {}
@@ -432,7 +453,6 @@ elif st.session_state.stage == "quiz":
     elapsed = (datetime.now(TZ) - st.session_state.start_time).total_seconds()
     remaining_sec = max(0, int(st.session_state.duration_min * 60 - elapsed))
 
-    # 隱藏觸發按鈕：切出畫面違規交卷
     if st.button("VIOLATION_TRIGGER", key="hidden_violation_btn"):
         st.session_state.violations += 1
         if st.session_state.violations >= MAX_VIOLATIONS:
@@ -441,7 +461,6 @@ elif st.session_state.stage == "quiz":
         else:
             st.warning(f"⚠️ 警告：偵測到您切出作答畫面！（第 {st.session_state.violations}/{MAX_VIOLATIONS} 次）")
 
-    # 隱藏觸發按鈕：倒數時間到強制自動交卷（不受二次確認勾選框鎖定影響）
     if st.button("TIMEUP_TRIGGER", key="hidden_timeup_btn"):
         grade_and_submit(reason="⏰ 時間到自動交卷")
         st.rerun()
@@ -514,22 +533,18 @@ elif st.session_state.stage == "quiz":
     if st.session_state.violations > 0:
         st.warning(f"⚠️ 目前已累計切出畫面：{st.session_state.violations} / {MAX_VIOLATIONS} 次（滿 {MAX_VIOLATIONS} 次將自動強制交卷）")
 
-    # 依序渲染各大題
     for sec in st.session_state.exam_sections:
         st.divider()
         st.subheader(f"📌 {sec['sec_name']}")
 
-        # 若本大題有音檔，於大題頂部嵌入 st.audio 播放器
         if sec.get("audio_url"):
             st.caption("🎧 請點擊下方播放器聆聽音檔並作答本大題：")
             st.audio(normalize_gdrive_url(sec["audio_url"], mode="download"))
 
         for q in sec["questions"]:
-            # 若本題帶有新文章（克漏字／閱讀測驗題組開頭），自動在題目前方插入閱讀框
             if q.get("passage"):
                 st.markdown(f'<div class="reading-box">{q["passage"]}</div>', unsafe_allow_html=True)
 
-            # 若本題帶有圖片（例如聽力圖片題），自動在選項上方顯示圖片
             if q.get("image_url"):
                 st.image(normalize_gdrive_url(q["image_url"], mode="image"), use_container_width=True)
 
@@ -558,7 +573,6 @@ elif st.session_state.stage == "quiz":
     else:
         st.caption(f"✅ 作答進度：{answered_count} / {total_questions} 題（已全部作答完畢）")
 
-    # 二次確認勾選框（防止手機滑動誤觸交卷）
     confirm_submit = st.checkbox(
         "☑️ 我已檢查所有答案，確認要送出試卷（交卷後無法修改）",
         key="confirm_submit_chk"
