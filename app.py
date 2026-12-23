@@ -227,7 +227,7 @@ def build_exam_sections(raw_rows):
 # ================= Session State 初始化 =================
 defaults = {
     "stage": "login",
-    "pending_student": None,   # 暫存待確認身分的學生資料
+    "pending_student": None,
     "student_id": "",
     "student_name": "",
     "class_name": "",
@@ -388,7 +388,7 @@ with st.sidebar:
             st.session_state.is_teacher = False
             st.rerun()
 
-# ================= 階段 1：學生登入頁（含姓名確認） =================
+# ================= 階段 1：學生登入頁（含姓名確認與一鍵全螢幕開始） =================
 if st.session_state.stage == "login":
     settings = load_settings()
     exam_open = settings.get("開放測驗", "TRUE").upper() in ("TRUE", "YES", "1", "是")
@@ -433,7 +433,7 @@ if st.session_state.stage == "login":
                     }
                     st.rerun()
 
-    # --- 步驟 2：顯示姓名供學生確認 ---
+    # --- 步驟 2：顯示姓名供學生確認，並直接進入全螢幕開始測驗 ---
     else:
         ps = st.session_state.pending_student
         st.info(
@@ -442,31 +442,85 @@ if st.session_state.stage == "login":
             f"* **學號：** {ps['id']}\n"
             f"* **姓名：** {ps['name']}"
         )
+
+        # 隱藏的 Streamlit 觸發按鈕（給 JS 在進入全螢幕的同時點擊）
+        if st.button("START_EXAM_TRIGGER", key="hidden_start_btn"):
+            try:
+                raw_rows = load_sheet_data(bank_sheet)
+            except Exception as e:
+                st.error(f"讀取題庫「{bank_sheet}」失敗，請通知老師檢查試算表分頁名稱。({e})")
+                st.stop()
+
+            if not raw_rows:
+                st.error(f"題庫「{bank_sheet}」內沒有題目，請通知老師。")
+            else:
+                sections = build_exam_sections(raw_rows)
+                st.session_state.student_id = ps["id"]
+                st.session_state.student_name = ps["name"]
+                st.session_state.class_name = ps["class_name"]
+                st.session_state.exam_title = exam_title
+                st.session_state.exam_sections = sections
+                st.session_state.user_answers = {}
+                st.session_state.start_time = datetime.now(TZ)
+                st.session_state.duration_min = duration_min
+                st.session_state.violations = 0
+                st.session_state.pending_student = None
+                st.session_state.stage = "quiz"
+                st.rerun()
+
         col1, col2 = st.columns(2)
         with col1:
-            if st.button("✅ 確認是我本人，開始測驗", type="primary", use_container_width=True):
-                try:
-                    raw_rows = load_sheet_data(bank_sheet)
-                except Exception as e:
-                    st.error(f"讀取題庫「{bank_sheet}」失敗，請通知老師檢查試算表分頁名稱。({e})")
-                    st.stop()
+            # 客製化 HTML 按鈕：點擊當下直接呼叫瀏覽器全螢幕，再觸發進入考場
+            start_fs_html = """
+            <div style="margin:0; padding:0;">
+                <button id="confirm-fs-start-btn" type="button" style="
+                    width:100%; background:#ff4b4b; color:#fff; border:none;
+                    padding:10px 14px; border-radius:8px; font-size:16px;
+                    font-weight:bold; cursor:pointer; line-height:1.4;">
+                    ✅ 確認是我本人，進入全螢幕開始
+                </button>
+            </div>
+            <script>
+            const parentDoc = window.parent.document;
 
-                if not raw_rows:
-                    st.error(f"題庫「{bank_sheet}」內沒有題目，請通知老師。")
-                else:
-                    sections = build_exam_sections(raw_rows)
-                    st.session_state.student_id = ps["id"]
-                    st.session_state.student_name = ps["name"]
-                    st.session_state.class_name = ps["class_name"]
-                    st.session_state.exam_title = exam_title
-                    st.session_state.exam_sections = sections
-                    st.session_state.user_answers = {}
-                    st.session_state.start_time = datetime.now(TZ)
-                    st.session_state.duration_min = duration_min
-                    st.session_state.violations = 0
-                    st.session_state.pending_student = None
-                    st.session_state.stage = "quiz"
-                    st.rerun()
+            function hideStartTrigger() {
+                const buttons = parentDoc.querySelectorAll('button');
+                buttons.forEach(b => {
+                    const txt = (b.innerText || b.textContent || '').trim();
+                    if (txt.includes('START_EXAM_TRIGGER')) {
+                        const wrap = b.closest('div[data-testid="stButton"]') || b;
+                        wrap.style.position = 'fixed';
+                        wrap.style.left = '-9999px';
+                        wrap.style.opacity = '0';
+                        wrap.style.pointerEvents = 'none';
+                    }
+                });
+            }
+            hideStartTrigger();
+            setInterval(hideStartTrigger, 300);
+
+            const btn = document.getElementById('confirm-fs-start-btn');
+            btn.addEventListener('click', () => {
+                // 1. 趁使用者點擊當下立刻啟動全螢幕
+                const docEl = parentDoc.documentElement;
+                if (!parentDoc.fullscreenElement) {
+                    if (docEl.requestFullscreen) docEl.requestFullscreen().catch(() => {});
+                    else if (docEl.webkitRequestFullscreen) docEl.webkitRequestFullscreen();
+                }
+                // 2. 短暫延遲 150ms 後點擊隱藏按鈕進入測驗
+                btn.disabled = true;
+                btn.innerText = '正在進入考場...';
+                setTimeout(() => {
+                    const buttons = parentDoc.querySelectorAll('button');
+                    buttons.forEach(b => {
+                        const txt = (b.innerText || b.textContent || '').trim();
+                        if (txt.includes('START_EXAM_TRIGGER')) b.click();
+                    });
+                }, 150);
+            });
+            </script>
+            """
+            components.html(start_fs_html, height=52)
         with col2:
             if st.button("↩️ 不是我，重新輸入", use_container_width=True):
                 st.session_state.pending_student = None
@@ -506,7 +560,7 @@ elif st.session_state.stage == "quiz":
             background:#0d6efd; color:#fff; border:none;
             padding:8px 18px; border-radius:6px; font-size:15px;
             font-weight:bold; cursor:pointer;">
-            🖥️ 進入全螢幕作答（防誤觸跳轉）
+            🖥️ 重新進入全螢幕模式
         </button>
     </div>
     <script>
@@ -537,14 +591,14 @@ elif st.session_state.stage == "quiz":
     hideTriggerButtons();
     setInterval(hideTriggerButtons, 800);
 
-    // 全螢幕切換按鈕
+    // 全螢幕狀態顯示與備用按鈕
     const fsBtn = document.getElementById('fs-btn');
     function updateFsBtnText() {{
         if (parentDoc.fullscreenElement) {{
-            fsBtn.innerText = '✅ 已進入全螢幕模式';
+            fsBtn.innerText = '✅ 已在全螢幕保護模式中';
             fsBtn.style.background = '#198754';
         }} else {{
-            fsBtn.innerText = '🖥️ 進入全螢幕作答（防誤觸跳轉）';
+            fsBtn.innerText = '🖥️ 重新進入全螢幕模式';
             fsBtn.style.background = '#0d6efd';
         }}
     }}
@@ -622,61 +676,4 @@ elif st.session_state.stage == "quiz":
     components.html(anti_cheat_js, height=115)
 
     if st.session_state.violations > 0:
-        st.warning(f"⚠️ 目前已累計違規（切出畫面/退出全螢幕）：{st.session_state.violations} / {MAX_VIOLATIONS} 次（滿 {MAX_VIOLATIONS} 次將自動強制交卷）")
-
-    for sec in st.session_state.exam_sections:
-        st.divider()
-        st.subheader(f"📌 {sec['sec_name']}")
-
-        if sec.get("audio_url"):
-            st.caption("🎧 請點擊下方播放器聆聽音檔並作答本大題：")
-            st.audio(normalize_gdrive_url(sec["audio_url"], mode="download"))
-
-        for q in sec["questions"]:
-            if q.get("passage"):
-                st.markdown(f'<div class="reading-box">{q["passage"]}</div>', unsafe_allow_html=True)
-
-            if q.get("image_url"):
-                st.image(normalize_gdrive_url(q["image_url"], mode="image"), use_container_width=True)
-
-            q_label = f"**第 {q['q_num']} 題**"
-            if q["prompt"]:
-                q_label += f"：{q['prompt']}"
-            q_label += f"  `({q['points']:g} 分)`"
-
-            prev_val = st.session_state.user_answers.get(q["q_idx"], None)
-            prev_idx = q["options"].index(prev_val) if prev_val in q["options"] else None
-
-            choice = st.radio(
-                q_label,
-                options=q["options"],
-                index=prev_idx,
-                key=f"q_{q['q_idx']}"
-            )
-            st.session_state.user_answers[q["q_idx"]] = choice if choice is not None else ""
-
-    st.divider()
-
-    total_questions = sum(len(s["questions"]) for s in st.session_state.exam_sections)
-    answered_count = sum(1 for v in st.session_state.user_answers.values() if str(v).strip() != "")
-    if answered_count < total_questions:
-        st.caption(f"💡 作答進度：{answered_count} / {total_questions} 題（尚有 **{total_questions - answered_count}** 題未作答）")
-    else:
-        st.caption(f"✅ 作答進度：{answered_count} / {total_questions} 題（已全部作答完畢）")
-
-    confirm_submit = st.checkbox(
-        "☑️ 我已檢查所有答案，確認要送出試卷（交卷後無法修改）",
-        key="confirm_submit_chk"
-    )
-    if st.button(
-        "✅ 確認交卷（送出後無法修改）",
-        type="primary",
-        use_container_width=True,
-        disabled=not confirm_submit
-    ):
-        grade_and_submit(reason="正常交卷")
-        st.rerun()
-
-# ================= 階段 3：交卷完成頁 =================
-elif st.session_state.stage == "done":
-    render_student_post_submit_panel()
+        st.warning(f"⚠️ 目前已累計違規（切出畫面/退出全螢幕）：{st.session_state.violations
