@@ -615,6 +615,7 @@ elif st.session_state.stage == "quiz":
     }}
     if (fsBtn) {{
         fsBtn.addEventListener('click', () => {{
+            parentWin._lastViolationTime = Date.now() + 1500;
             const docEl = parentDoc.documentElement;
             try {{
                 if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) {{
@@ -631,27 +632,27 @@ elif st.session_state.stage == "quiz":
         updateFsBtnText();
     }}
 
-    // 固定在螢幕正中央的警告彈窗（不依賴 iframe 內的函式，確保絕對秒關不卡死）
+    // 固定在螢幕正中央的警告彈窗（直接移除 DOM＋重設冷卻防誤觸）
     parentWin._showCenterWarning = function(count, maxCount) {{
-        let overlay = parentDoc.getElementById('cheat-warning-overlay');
-        if (!overlay) {{
-            overlay = parentDoc.createElement('div');
-            overlay.id = 'cheat-warning-overlay';
-            overlay.style.cssText = `
-                position: fixed;
-                top: 0; left: 0;
-                width: 100vw; height: 100vh;
-                background: rgba(0, 0, 0, 0.75);
-                z-index: 9999999;
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                padding: 20px;
-                box-sizing: border-box;
-            `;
-            parentDoc.body.appendChild(overlay);
-        }}
-        overlay.style.display = 'flex';
+        const oldOv = parentDoc.getElementById('cheat-warning-overlay');
+        if (oldOv) oldOv.remove();
+
+        const overlay = parentDoc.createElement('div');
+        overlay.id = 'cheat-warning-overlay';
+        overlay.style.cssText = `
+            position: fixed;
+            top: 0; left: 0;
+            width: 100vw; height: 100vh;
+            background: rgba(0, 0, 0, 0.75);
+            z-index: 9999999;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+            box-sizing: border-box;
+        `;
+        parentDoc.body.appendChild(overlay);
+
         const isFinal = count >= maxCount;
         overlay.innerHTML = `
             <div style="
@@ -675,7 +676,7 @@ elif st.session_state.stage == "quiz":
                 </div>
                 ${{isFinal ? '' : `
                 <button id="cheat-dismiss-btn" type="button"
-                    onclick="var ov=document.getElementById('cheat-warning-overlay'); if(ov) ov.style.display='none';"
+                    onclick="var ov=document.getElementById('cheat-warning-overlay'); if(ov) ov.remove();"
                     style="
                         background: #dc3545; color: #fff; border: none;
                         padding: 12px 24px; border-radius: 8px;
@@ -687,14 +688,19 @@ elif st.session_state.stage == "quiz":
         const dismissBtn = parentDoc.getElementById('cheat-dismiss-btn');
         if (dismissBtn) {{
             dismissBtn.onclick = function(e) {{
-                // 1. 優先且保證關閉警告彈窗，絕對不卡死
                 if (e) {{
                     e.preventDefault();
                     e.stopPropagation();
                 }}
-                overlay.style.display = 'none';
 
-                // 2. 接著嘗試拉回全螢幕（就算瀏覽器阻擋也不會影響關閉彈窗）
+                // 1. 先上鎖並重設冷卻時間，避免「重新進入全螢幕」瞬間又誤觸發警告
+                parentWin._lastViolationTime = Date.now() + 1500;
+
+                // 2. 直接將整個警告彈窗從畫面上移除，保證絕對消失不卡住
+                const ov = parentDoc.getElementById('cheat-warning-overlay');
+                if (ov) ov.remove();
+
+                // 3. 拉回全螢幕
                 try {{
                     const docEl = parentDoc.documentElement;
                     if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) {{
