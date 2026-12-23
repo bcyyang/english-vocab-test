@@ -10,7 +10,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v2.1 (2026-12-23)"
+APP_VERSION = "v2.2 (2026-12-23)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -321,15 +321,16 @@ def grade_and_submit(reason="正常交卷"):
     st.session_state.submitted_records = detail_logs
     st.session_state.stage = "done"
 
-# ================= 交卷後面板（解除防作弊監聽） =================
+# ================= 交卷後面板（移除固定計時條＋解除防作弊監聽） =================
 def render_student_post_submit_panel():
     components.html("""
     <script>
     try {
         const parentDoc = window.parent.document;
         const parentWin = window.parent;
-        // 清除任何可能殘留的舊版 overlay
         parentDoc.querySelectorAll('#cheat-warning-overlay').forEach(el => el.remove());
+        parentDoc.querySelectorAll('#fixed-exam-hud').forEach(el => el.remove());
+        if (parentWin._examCountdown) clearInterval(parentWin._examCountdown);
         if (parentWin._onVisChange) parentDoc.removeEventListener('visibilitychange', parentWin._onVisChange);
         if (parentWin._onBlur) parentWin.removeEventListener('blur', parentWin._onBlur);
         if (parentWin._onFsChange) {
@@ -587,27 +588,14 @@ elif st.session_state.stage == "quiz":
     if st.session_state.violations > 0:
         st.error(f"⚠️ 目前已累計違規：{st.session_state.violations} / {MAX_VIOLATIONS} 次（滿 {MAX_VIOLATIONS} 次將自動強制交卷）")
 
+    # 注意：height=0，計時器與全螢幕按鈕改由 JS 固定浮動在瀏覽器視窗右上角，不隨畫面捲動
     anti_cheat_js = f"""
-    <div id="timer-box" style="
-        background:#fff3cd; border:1px solid #ffe69c; color:#664d03;
-        padding:10px 14px; border-radius:8px; font-weight:bold;
-        font-size:18px; text-align:center; margin-bottom:8px;">
-        ⏳ 剩餘時間計算中...
-    </div>
-    <div style="text-align:center; margin-bottom:6px;">
-        <button id="fs-btn" type="button" style="
-            background:#0d6efd; color:#fff; border:none;
-            padding:8px 18px; border-radius:6px; font-size:15px;
-            font-weight:bold; cursor:pointer;">
-            🖥️ 重新進入全螢幕模式
-        </button>
-    </div>
     <script>
     const parentDoc = window.parent.document;
     const parentWin = window.parent;
     const maxV = {MAX_VIOLATIONS};
 
-    // 確保頁面上沒有任何殘留的舊版 overlay
+    // 清除任何殘留的舊版 overlay
     parentDoc.querySelectorAll('#cheat-warning-overlay').forEach(el => el.remove());
 
     // 每次 rerun 都強制同步最新違規次數
@@ -637,70 +625,123 @@ elif st.session_state.stage == "quiz":
     hideTriggerButtons();
     setInterval(hideTriggerButtons, 800);
 
-    // 全螢幕狀態顯示與備用按鈕
-    const fsBtn = document.getElementById('fs-btn');
-    function updateFsBtnText() {{
-        if (!fsBtn) return;
-        if (parentDoc.fullscreenElement || parentDoc.webkitFullscreenElement) {{
-            fsBtn.innerText = '✅ 已在全螢幕保護模式中';
-            fsBtn.style.background = '#198754';
-        }} else {{
-            fsBtn.innerText = '🖥️ 重新進入全螢幕模式';
-            fsBtn.style.background = '#0d6efd';
-        }}
-    }}
-    if (fsBtn) {{
-        fsBtn.addEventListener('click', () => {{
-            parentWin._lastViolationTime = Date.now() + 2000;
-            const docEl = parentDoc.documentElement;
-            try {{
-                if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) {{
-                    const req = docEl.requestFullscreen || docEl.webkitRequestFullscreen || docEl.mozRequestFullScreen || docEl.msRequestFullscreen;
-                    if (req) {{
-                        const p = req.call(docEl);
-                        if (p && p.catch) p.catch(() => {{}});
-                    }}
+    // 嘗試進入全螢幕（獨立函式）
+    parentWin._enterExamFullscreen = function() {{
+        parentWin._lastViolationTime = Date.now() + 2000;  // 防止剛拉回全螢幕就誤觸警告
+        const docEl = parentDoc.documentElement;
+        try {{
+            if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) {{
+                const req = docEl.requestFullscreen || docEl.webkitRequestFullscreen || docEl.mozRequestFullScreen || docEl.msRequestFullscreen;
+                if (req) {{
+                    const p = req.call(docEl);
+                    if (p && p.catch) p.catch(() => {{}});
                 }}
-            }} catch (err) {{}}
-        }});
-        updateFsBtnText();
+            }}
+        }} catch (err) {{}}
+    }};
+
+    // 建立固定在右上角、不隨捲動消失的計時條與全螢幕按鈕
+    let hud = parentDoc.getElementById('fixed-exam-hud');
+    if (!hud) {{
+        hud = parentDoc.createElement('div');
+        hud.id = 'fixed-exam-hud';
+        hud.style.cssText = `
+            position: fixed;
+            top: 12px;
+            right: 16px;
+            z-index: 99999;
+            background: #fff3cd;
+            border: 2px solid #ffe69c;
+            border-radius: 10px;
+            padding: 8px 12px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.18);
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            font-family: -apple-system, BlinkMacSystemFont, 'Microsoft JhengHei', sans-serif;
+        `;
+        hud.innerHTML = `
+            <span id="hud-timer-text" style="font-size:15px; font-weight:bold; color:#664d03; white-space:nowrap;">⏳ 計算中...</span>
+            <button id="hud-fs-btn" type="button" style="
+                background:#0d6efd; color:#fff; border:none;
+                padding:5px 10px; border-radius:6px; font-size:13px;
+                font-weight:bold; cursor:pointer; white-space:nowrap;">
+                🖥️ 回到全螢幕
+            </button>
+        `;
+        parentDoc.body.appendChild(hud);
     }}
 
-    // 倒數計時器
+    const hudTimerText = parentDoc.getElementById('hud-timer-text');
+    const hudFsBtn = parentDoc.getElementById('hud-fs-btn');
+
+    function updateHudFsBtn() {{
+        if (!hudFsBtn) return;
+        if (parentDoc.fullscreenElement || parentDoc.webkitFullscreenElement) {{
+            hudFsBtn.innerText = '✅ 全螢幕中';
+            hudFsBtn.style.background = '#198754';
+        }} else {{
+            hudFsBtn.innerText = '🖥️ 回到全螢幕';
+            hudFsBtn.style.background = '#0d6efd';
+        }}
+    }}
+    if (hudFsBtn) {{
+        hudFsBtn.onclick = () => {{
+            parentWin._enterExamFullscreen();
+            setTimeout(updateHudFsBtn, 300);
+        }};
+    }}
+    updateHudFsBtn();
+
+    // 倒數計時器（掛在 parentWin 防止重複開多個 setInterval）
+    if (parentWin._examCountdown) clearInterval(parentWin._examCountdown);
     let remaining = {remaining_sec};
-    const timerBox = document.getElementById('timer-box');
-    const countdown = setInterval(() => {{
+    function renderTimer() {{
+        if (!hudTimerText || !hud) return;
         const m = Math.floor(remaining / 60);
         const s = remaining % 60;
-        timerBox.innerText = `⏳ 剩餘時間：${{m}} 分 ${{s < 10 ? '0' : ''}}${{s}} 秒`;
+        hudTimerText.innerText = `⏳ ${{m}}:${{s < 10 ? '0' : ''}}${{s}}`;
         if (remaining <= 60) {{
-            timerBox.style.background = '#f8d7da';
-            timerBox.style.borderColor = '#f5c2c7';
-            timerBox.style.color = '#842029';
+            hud.style.background = '#f8d7da';
+            hud.style.borderColor = '#f5c2c7';
+            hudTimerText.style.color = '#842029';
+        }} else {{
+            hud.style.background = '#fff3cd';
+            hud.style.borderColor = '#ffe69c';
+            hudTimerText.style.color = '#664d03';
         }}
-        if (remaining <= 0) {{
-            clearInterval(countdown);
-            timerBox.innerText = "⏰ 時間到！正在強制交卷...";
-            clickHiddenButton('TIMEUP_TRIGGER');
-        }}
+    }}
+    renderTimer();
+    parentWin._examCountdown = setInterval(() => {{
         remaining -= 1;
+        if (remaining <= 0) {{
+            clearInterval(parentWin._examCountdown);
+            if (hudTimerText) hudTimerText.innerText = '⏰ 時間到！交卷中...';
+            clickHiddenButton('TIMEUP_TRIGGER');
+            return;
+        }}
+        renderTimer();
     }}, 1000);
 
-    // 違規回報函式：改用瀏覽器原生 alert()，保證置中且按「確定」100% 消失絕不卡死
+    // 違規回報函式：使用原生 alert()，按確定後立刻嘗試自動拉回全螢幕
     parentWin._reportViolation = function() {{
         const now = Date.now();
         if (parentWin._lastViolationTime && (now < parentWin._lastViolationTime)) return;
-        parentWin._lastViolationTime = now + 2000;  // 2秒冷卻防連扣
+        parentWin._lastViolationTime = now + 2000;
 
         parentWin._currentViolations = (parentWin._currentViolations || 0) + 1;
         const c = parentWin._currentViolations;
 
         if (c >= maxV) {{
             parentWin.alert(`⚠️ 警告：偵測到切出畫面／退出全螢幕！\\n目前違規次數：${{c}} / ${{maxV}} 次\\n已達上限，系統將自動強制交卷！`);
+            clickHiddenButton('VIOLATION_TRIGGER');
         }} else {{
-            parentWin.alert(`⚠️ 警告：偵測到切出畫面／退出全螢幕！\\n目前違規次數：${{c}} / ${{maxV}} 次\\n滿 ${{maxV}} 次系統將自動強制交卷！\\n\\n按「確定」後，請點選頁面上方藍色按鈕回到全螢幕。`);
+            parentWin.alert(`⚠️ 警告：偵測到切出畫面／退出全螢幕！\\n目前違規次數：${{c}} / ${{maxV}} 次\\n滿 ${{maxV}} 次系統將自動強制交卷！\\n\\n按「確定」後將嘗試回到全螢幕。`);
+            // 按下確定後立即嘗試拉回全螢幕
+            parentWin._enterExamFullscreen();
+            setTimeout(updateHudFsBtn, 300);
+            clickHiddenButton('VIOLATION_TRIGGER');
         }}
-        clickHiddenButton('VIOLATION_TRIGGER');
     }};
 
     // 每次先清除舊的監聽器，再重新綁定最新的
@@ -715,6 +756,7 @@ elif st.session_state.stage == "quiz":
     parentWin._onVisChange = () => {{ if (parentDoc.hidden) parentWin._reportViolation(); }};
     parentWin._onBlur = () => {{ parentWin._reportViolation(); }};
     parentWin._onFsChange = () => {{
+        updateHudFsBtn();
         if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) parentWin._reportViolation();
     }};
     parentWin._onBeforeUnload = (e) => {{ e.preventDefault(); e.returnValue = ''; }};
@@ -729,7 +771,7 @@ elif st.session_state.stage == "quiz":
     parentDoc.oncopy = (e) => e.preventDefault();
     </script>
     """
-    components.html(anti_cheat_js, height=115)
+    components.html(anti_cheat_js, height=0)
 
     for sec in st.session_state.exam_sections:
         st.divider()
