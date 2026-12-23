@@ -19,7 +19,7 @@ st.set_page_config(
 
 TZ = pytz.timezone('Asia/Taipei')
 SPREADSHEET_ID = "1dtHgGX83k91_9dB4VS_qa7BoqJyN2ajmzAdDu0uKBiA"
-MAX_VIOLATIONS = 3  # 允許切出畫面最大次數
+MAX_VIOLATIONS = 3  # 允許切出畫面／跳轉／退出全螢幕最大次數
 
 st.markdown("""
     <style>
@@ -227,6 +227,7 @@ def build_exam_sections(raw_rows):
 # ================= Session State 初始化 =================
 defaults = {
     "stage": "login",
+    "pending_student": None,   # 暫存待確認身分的學生資料
     "student_id": "",
     "student_name": "",
     "class_name": "",
@@ -347,7 +348,7 @@ with st.sidebar:
     else:
         st.success("已登入教師模式")
         cur_set = load_settings()
-        
+
         roster_list = list_roster_sheets()
         cur_roster = cur_set.get("目前名單分頁", roster_list[0])
         roster_idx = roster_list.index(cur_roster) if cur_roster in roster_list else 0
@@ -387,7 +388,7 @@ with st.sidebar:
             st.session_state.is_teacher = False
             st.rerun()
 
-# ================= 階段 1：學生登入頁 =================
+# ================= 階段 1：學生登入頁（含姓名確認） =================
 if st.session_state.stage == "login":
     settings = load_settings()
     exam_open = settings.get("開放測驗", "TRUE").upper() in ("TRUE", "YES", "1", "是")
@@ -404,25 +405,46 @@ if st.session_state.stage == "login":
 
     st.caption(f"作答限時：**{duration_min} 分鐘** ｜ 本次測驗包含聽力播放，**請先確認已戴上耳機並測試音量**。")
 
-    with st.form("login_form"):
-        sid_input = st.text_input("請輸入學號（例如 U1321051）").strip().upper()
-        submitted = st.form_submit_button("開始測驗", type="primary", use_container_width=True)
+    # --- 步驟 1：尚未查詢學號 ---
+    if st.session_state.pending_student is None:
+        with st.form("login_form"):
+            sid_input = st.text_input("請輸入學號（例如 U1321051）").strip().upper()
+            submitted = st.form_submit_button("🔍 查詢學號並確認姓名", type="primary", use_container_width=True)
 
-    if submitted:
-        if not sid_input:
-            st.error("請輸入學號！")
-        else:
-            try:
-                roster = load_sheet_data(roster_sheet)
-            except Exception as e:
-                st.error(f"讀取名單「{roster_sheet}」失敗，請通知老師檢查試算表分頁名稱。({e})")
-                st.stop()
-
-            student_row = next((r for r in roster if str(r.get("學號", "")).strip().upper() == sid_input), None)
-
-            if not student_row:
-                st.error(f"在「{roster_sheet}」中找不到此學號，請確認是否輸入正確或舉手告知老師。")
+        if submitted:
+            if not sid_input:
+                st.error("請輸入學號！")
             else:
+                try:
+                    roster = load_sheet_data(roster_sheet)
+                except Exception as e:
+                    st.error(f"讀取名單「{roster_sheet}」失敗，請通知老師檢查試算表分頁名稱。({e})")
+                    st.stop()
+
+                student_row = next((r for r in roster if str(r.get("學號", "")).strip().upper() == sid_input), None)
+
+                if not student_row:
+                    st.error(f"在「{roster_sheet}」中找不到此學號，請確認是否輸入正確或舉手告知老師。")
+                else:
+                    st.session_state.pending_student = {
+                        "id": sid_input,
+                        "name": str(student_row.get("姓名", "")).strip(),
+                        "class_name": str(student_row.get("班級", roster_sheet.replace("名單_", ""))).strip(),
+                    }
+                    st.rerun()
+
+    # --- 步驟 2：顯示姓名供學生確認 ---
+    else:
+        ps = st.session_state.pending_student
+        st.info(
+            f"### 👤 請確認您的身分\n"
+            f"* **班級：** {ps['class_name']}\n"
+            f"* **學號：** {ps['id']}\n"
+            f"* **姓名：** {ps['name']}"
+        )
+        col1, col2 = st.columns(2)
+        with col1:
+            if st.button("✅ 確認是我本人，開始測驗", type="primary", use_container_width=True):
                 try:
                     raw_rows = load_sheet_data(bank_sheet)
                 except Exception as e:
@@ -433,17 +455,22 @@ if st.session_state.stage == "login":
                     st.error(f"題庫「{bank_sheet}」內沒有題目，請通知老師。")
                 else:
                     sections = build_exam_sections(raw_rows)
-                    st.session_state.student_id = sid_input
-                    st.session_state.student_name = str(student_row.get("姓名", "")).strip()
-                    st.session_state.class_name = str(student_row.get("班級", roster_sheet.replace("名單_", ""))).strip()
+                    st.session_state.student_id = ps["id"]
+                    st.session_state.student_name = ps["name"]
+                    st.session_state.class_name = ps["class_name"]
                     st.session_state.exam_title = exam_title
                     st.session_state.exam_sections = sections
                     st.session_state.user_answers = {}
                     st.session_state.start_time = datetime.now(TZ)
                     st.session_state.duration_min = duration_min
                     st.session_state.violations = 0
+                    st.session_state.pending_student = None
                     st.session_state.stage = "quiz"
                     st.rerun()
+        with col2:
+            if st.button("↩️ 不是我，重新輸入", use_container_width=True):
+                st.session_state.pending_student = None
+                st.rerun()
 
 # ================= 階段 2：學生作答頁 =================
 elif st.session_state.stage == "quiz":
@@ -453,14 +480,16 @@ elif st.session_state.stage == "quiz":
     elapsed = (datetime.now(TZ) - st.session_state.start_time).total_seconds()
     remaining_sec = max(0, int(st.session_state.duration_min * 60 - elapsed))
 
+    # 隱藏觸發按鈕：切出畫面／跳轉／退出全螢幕違規交卷
     if st.button("VIOLATION_TRIGGER", key="hidden_violation_btn"):
         st.session_state.violations += 1
         if st.session_state.violations >= MAX_VIOLATIONS:
-            grade_and_submit(reason=f"⚠️ 切出畫面達 {MAX_VIOLATIONS} 次強制交卷")
+            grade_and_submit(reason=f"⚠️ 切出畫面/退出全螢幕達 {MAX_VIOLATIONS} 次強制交卷")
             st.rerun()
         else:
-            st.warning(f"⚠️ 警告：偵測到您切出作答畫面！（第 {st.session_state.violations}/{MAX_VIOLATIONS} 次）")
+            st.warning(f"⚠️ 警告：偵測到您切出作答畫面或退出全螢幕！（第 {st.session_state.violations}/{MAX_VIOLATIONS} 次）")
 
+    # 隱藏觸發按鈕：時間到強制自動交卷（不受二次確認勾選框鎖定影響）
     if st.button("TIMEUP_TRIGGER", key="hidden_timeup_btn"):
         grade_and_submit(reason="⏰ 時間到自動交卷")
         st.rerun()
@@ -472,8 +501,25 @@ elif st.session_state.stage == "quiz":
         font-size:18px; text-align:center; margin-bottom:8px;">
         ⏳ 剩餘時間計算中...
     </div>
+    <div style="text-align:center; margin-bottom:6px;">
+        <button id="fs-btn" type="button" style="
+            background:#0d6efd; color:#fff; border:none;
+            padding:8px 18px; border-radius:6px; font-size:15px;
+            font-weight:bold; cursor:pointer;">
+            🖥️ 進入全螢幕作答（防誤觸跳轉）
+        </button>
+    </div>
     <script>
     const parentDoc = window.parent.document;
+    const parentWin = window.parent;
+
+    function clickHiddenButton(keyword) {{
+        const buttons = parentDoc.querySelectorAll('button');
+        buttons.forEach(b => {{
+            const txt = (b.innerText || b.textContent || '').trim();
+            if (txt.includes(keyword)) b.click();
+        }});
+    }}
 
     function hideTriggerButtons() {{
         const buttons = parentDoc.querySelectorAll('button');
@@ -491,6 +537,27 @@ elif st.session_state.stage == "quiz":
     hideTriggerButtons();
     setInterval(hideTriggerButtons, 800);
 
+    // 全螢幕切換按鈕
+    const fsBtn = document.getElementById('fs-btn');
+    function updateFsBtnText() {{
+        if (parentDoc.fullscreenElement) {{
+            fsBtn.innerText = '✅ 已進入全螢幕模式';
+            fsBtn.style.background = '#198754';
+        }} else {{
+            fsBtn.innerText = '🖥️ 進入全螢幕作答（防誤觸跳轉）';
+            fsBtn.style.background = '#0d6efd';
+        }}
+    }}
+    fsBtn.addEventListener('click', () => {{
+        const docEl = parentDoc.documentElement;
+        if (!parentDoc.fullscreenElement) {{
+            if (docEl.requestFullscreen) docEl.requestFullscreen().catch(() => {{}});
+            else if (docEl.webkitRequestFullscreen) docEl.webkitRequestFullscreen();
+        }}
+    }});
+    updateFsBtnText();
+
+    // 倒數計時器
     let remaining = {remaining_sec};
     const timerBox = document.getElementById('timer-box');
     const countdown = setInterval(() => {{
@@ -505,33 +572,57 @@ elif st.session_state.stage == "quiz":
         if (remaining <= 0) {{
             clearInterval(countdown);
             timerBox.innerText = "⏰ 時間到！正在強制交卷...";
-            const buttons = parentDoc.querySelectorAll('button');
-            buttons.forEach(b => {{
-                const txt = (b.innerText || b.textContent || '').trim();
-                if (txt.includes('TIMEUP_TRIGGER')) b.click();
-            }});
+            clickHiddenButton('TIMEUP_TRIGGER');
         }}
         remaining -= 1;
     }}, 1000);
 
-    if (!window.parent._antiCheatBound) {{
-        window.parent._antiCheatBound = true;
+    // 防跳轉與防作弊事件（加上 2.5 秒冷卻時間避免一次切出重複扣 2 次）
+    if (!parentWin._antiCheatBound) {{
+        parentWin._antiCheatBound = true;
+        let lastViolationTime = 0;
+
+        function reportViolation() {{
+            const now = Date.now();
+            if (now - lastViolationTime < 2500) return;
+            lastViolationTime = now;
+            clickHiddenButton('VIOLATION_TRIGGER');
+        }}
+
+        // 1. 切換分頁或跳去其他 App
         parentDoc.addEventListener('visibilitychange', () => {{
-            if (parentDoc.hidden) {{
-                const buttons = parentDoc.querySelectorAll('button');
-                buttons.forEach(b => {{
-                    const txt = (b.innerText || b.textContent || '').trim();
-                    if (txt.includes('VIOLATION_TRIGGER')) b.click();
-                }});
+            if (parentDoc.hidden) reportViolation();
+        }});
+
+        // 2. 視窗失去焦點（例如電腦開雙分割畫面偷查資料）
+        parentWin.addEventListener('blur', () => {{
+            reportViolation();
+        }});
+
+        // 3. 退出全螢幕警告
+        parentDoc.addEventListener('fullscreenchange', () => {{
+            updateFsBtnText();
+            if (!parentDoc.fullscreenElement) {{
+                reportViolation();
             }}
         }});
+
+        // 4. 防止誤按重新整理或上一頁跳轉離開
+        parentWin.addEventListener('beforeunload', (e) => {{
+            e.preventDefault();
+            e.returnValue = '';
+        }});
+
+        // 5. 停用右鍵與複製
+        parentDoc.addEventListener('contextmenu', (e) => e.preventDefault());
+        parentDoc.addEventListener('copy', (e) => e.preventDefault());
     }}
     </script>
     """
-    components.html(anti_cheat_js, height=65)
+    components.html(anti_cheat_js, height=115)
 
     if st.session_state.violations > 0:
-        st.warning(f"⚠️ 目前已累計切出畫面：{st.session_state.violations} / {MAX_VIOLATIONS} 次（滿 {MAX_VIOLATIONS} 次將自動強制交卷）")
+        st.warning(f"⚠️ 目前已累計違規（切出畫面/退出全螢幕）：{st.session_state.violations} / {MAX_VIOLATIONS} 次（滿 {MAX_VIOLATIONS} 次將自動強制交卷）")
 
     for sec in st.session_state.exam_sections:
         st.divider()
