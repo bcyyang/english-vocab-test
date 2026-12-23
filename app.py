@@ -10,7 +10,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v2.3 (2026-12-23)"
+APP_VERSION = "v2.5 (2026-12-23)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -321,15 +321,14 @@ def grade_and_submit(reason="正常交卷"):
     st.session_state.submitted_records = detail_logs
     st.session_state.stage = "done"
 
-# ================= 交卷後面板（移除固定計時條＋解除防作弊監聽） =================
+# ================= 交卷後面板（移除所有遮罩與固定計時條＋解除監聽） =================
 def render_student_post_submit_panel():
     components.html("""
     <script>
     try {
         const parentDoc = window.parent.document;
         const parentWin = window.parent;
-        parentDoc.querySelectorAll('#cheat-warning-overlay').forEach(el => el.remove());
-        parentDoc.querySelectorAll('#fixed-exam-hud').forEach(el => el.remove());
+        parentDoc.querySelectorAll('#cheat-warning-overlay, #fs-lock-overlay, #fixed-exam-hud').forEach(el => el.remove());
         if (parentWin._examCountdown) clearInterval(parentWin._examCountdown);
         if (parentWin._onVisChange) parentDoc.removeEventListener('visibilitychange', parentWin._onVisChange);
         if (parentWin._onBlur) parentWin.removeEventListener('blur', parentWin._onBlur);
@@ -587,7 +586,6 @@ elif st.session_state.stage == "quiz":
     if st.session_state.violations > 0:
         st.error(f"⚠️ 目前已累計違規：{st.session_state.violations} / {MAX_VIOLATIONS} 次（滿 {MAX_VIOLATIONS} 次將自動強制交卷）")
 
-    # height=10，確保瀏覽器 100% 會載入並執行此段腳本
     anti_cheat_js = f"""
     <script>
     const parentDoc = window.parent.document;
@@ -597,7 +595,7 @@ elif st.session_state.stage == "quiz":
     // 清除任何殘留的舊版 overlay
     parentDoc.querySelectorAll('#cheat-warning-overlay').forEach(el => el.remove());
 
-    // 每次 rerun 都強制同步最新違規次數
+    // 每次 rerun 同步後端違規次數
     parentWin._currentViolations = {st.session_state.violations};
 
     function clickHiddenButton(keyword) {{
@@ -624,9 +622,9 @@ elif st.session_state.stage == "quiz":
     hideTriggerButtons();
     setInterval(hideTriggerButtons, 800);
 
-    // 嘗試進入全螢幕（必須由使用者真實點擊按鈕才會 100% 通過瀏覽器權限檢查）
+    // 進入全螢幕函式（供右上角手動按鈕使用）
     parentWin._enterExamFullscreen = function() {{
-        parentWin._lastViolationTime = Date.now() + 2000;
+        parentWin._lastViolationTime = Date.now() + 3000;
         const docEl = parentDoc.documentElement;
         try {{
             if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) {{
@@ -639,7 +637,7 @@ elif st.session_state.stage == "quiz":
         }} catch (err) {{}}
     }};
 
-    // 建立固定在右上角（top: 56px 避開 Streamlit 工具列）、不隨捲動消失的計時條與全螢幕按鈕
+    // 建立固定在右上角（top: 56px 避開 Streamlit 工具列）、不隨捲動消失的計時條
     let hud = parentDoc.getElementById('fixed-exam-hud');
     if (!hud) {{
         hud = parentDoc.createElement('div');
@@ -648,7 +646,7 @@ elif st.session_state.stage == "quiz":
             position: fixed;
             top: 56px;
             right: 16px;
-            z-index: 999999;
+            z-index: 999998;
             background: #fff3cd;
             border: 2px solid #ffe69c;
             border-radius: 10px;
@@ -692,7 +690,7 @@ elif st.session_state.stage == "quiz":
     }}
     updateHudFsBtn();
 
-    // 倒數計時器（掛在 parentWin 防止重複開多個 setInterval）
+    // 倒數計時器（掛在 parentWin 防止重複）
     if (parentWin._examCountdown) clearInterval(parentWin._examCountdown);
     let remaining = {remaining_sec};
     function renderTimer() {{
@@ -722,22 +720,96 @@ elif st.session_state.stage == "quiz":
         renderTimer();
     }}, 1000);
 
-    // 違規回報函式：使用原生 alert()，保證不卡畫面
+    // 違規鎖定遮罩（v2.5：原生直接呼叫 requestFullscreen + 延遲 600ms 才更新後端）
+    parentWin._showViolationLock = function(count) {{
+        if (parentDoc.getElementById('fs-lock-overlay')) return;
+
+        const isFinal = (count >= maxV);
+        const overlay = parentDoc.createElement('div');
+        overlay.id = 'fs-lock-overlay';
+        overlay.style.cssText = `
+            position: fixed;
+            inset: 0;
+            z-index: 2147483647;
+            background: rgba(0, 0, 0, 0.85);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-family: -apple-system, BlinkMacSystemFont, 'Microsoft JhengHei', sans-serif;
+        `;
+
+        overlay.innerHTML = `
+            <div style="
+                background: #ffffff;
+                border-radius: 14px;
+                padding: 28px 32px;
+                max-width: 440px;
+                width: 90%;
+                text-align: center;
+                box-shadow: 0 10px 30px rgba(0,0,0,0.4);">
+                <div style="font-size: 40px; margin-bottom: 10px;">⚠️</div>
+                <h2 style="margin: 0 0 12px 0; color: #b02a37; font-size: 22px;">
+                    偵測到切出畫面／退出全螢幕！
+                </h2>
+                <p style="margin: 0 0 20px 0; color: #333; font-size: 16px; line-height: 1.6;">
+                    目前累計違規：<strong>${{count}} / ${{maxV}} 次</strong><br>
+                    ${{isFinal ? '<span style="color:#b02a37;font-weight:bold;">已達上限，系統將自動強制交卷！</span>' : `滿 ${{maxV}} 次系統將自動強制交卷。`}}
+                </p>
+                <button id="fs-lock-confirm-btn" type="button" style="
+                    width: 100%;
+                    background: ${{isFinal ? '#dc3545' : '#0d6efd'}};
+                    color: #ffffff;
+                    border: none;
+                    padding: 12px 18px;
+                    border-radius: 8px;
+                    font-size: 17px;
+                    font-weight: bold;
+                    cursor: pointer;">
+                    ${{isFinal ? '確定並查看成績' : '✅ 確定並自動回到全螢幕'}}
+                </button>
+            </div>
+        `;
+        parentDoc.body.appendChild(overlay);
+
+        const confirmBtn = parentDoc.getElementById('fs-lock-confirm-btn');
+        confirmBtn.onclick = () => {{
+            // 1. 給予 3 秒冷卻保護，防止切回全螢幕時誤觸連扣
+            parentWin._lastViolationTime = Date.now() + 3000;
+
+            // 2. 如果是違規未滿上限，直接在本次真實點擊的第一行「原生呼叫」全螢幕（最優先）
+            if (!isFinal) {{
+                try {{
+                    const docEl = parentDoc.documentElement;
+                    if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) {{
+                        const req = docEl.requestFullscreen || docEl.webkitRequestFullscreen || docEl.mozRequestFullScreen || docEl.msRequestFullscreen;
+                        if (req) {{
+                            const p = req.call(docEl);
+                            if (p && p.catch) p.catch(() => {{}});
+                        }}
+                    }}
+                }} catch (err) {{}}
+            }}
+
+            // 3. 徹底移除遮罩，保證絕對不會卡住畫面
+            parentDoc.querySelectorAll('#fs-lock-overlay').forEach(el => el.remove());
+            setTimeout(updateHudFsBtn, 300);
+
+            // 4. 延遲 600ms（等全螢幕完全切換穩定後）再通知後端紀錄違規次數，避免 Streamlit rerun 打斷全螢幕
+            setTimeout(() => {{
+                clickHiddenButton('VIOLATION_TRIGGER');
+            }}, 600);
+        }};
+    }};
+
     parentWin._reportViolation = function() {{
+        if (parentDoc.getElementById('fs-lock-overlay')) return;
+
         const now = Date.now();
         if (parentWin._lastViolationTime && (now < parentWin._lastViolationTime)) return;
-        parentWin._lastViolationTime = now + 2000;
+        parentWin._lastViolationTime = now + 2500;
 
         parentWin._currentViolations = (parentWin._currentViolations || 0) + 1;
-        const c = parentWin._currentViolations;
-
-        if (c >= maxV) {{
-            parentWin.alert(`⚠️ 警告：偵測到切出畫面／退出全螢幕！\\n目前違規次數：${{c}} / ${{maxV}} 次\\n已達上限，系統將自動強制交卷！`);
-            clickHiddenButton('VIOLATION_TRIGGER');
-        }} else {{
-            parentWin.alert(`⚠️ 警告：偵測到切出畫面／退出全螢幕！\\n目前違規次數：${{c}} / ${{maxV}} 次\\n滿 ${{maxV}} 次系統將自動強制交卷！\\n\\n👉 請點選畫面右上角的藍色「🖥️ 回到全螢幕」按鈕繼續作答。`);
-            clickHiddenButton('VIOLATION_TRIGGER');
-        }}
+        parentWin._showViolationLock(parentWin._currentViolations);
     }};
 
     // 每次先清除舊的監聽器，再重新綁定最新的
