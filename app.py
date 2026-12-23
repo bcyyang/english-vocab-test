@@ -545,6 +545,10 @@ elif st.session_state.stage == "quiz":
         grade_and_submit(reason="⏰ 時間到自動交卷")
         st.rerun()
 
+    # 如果已經有違規紀錄，在畫面最上方也固定保留一個醒目提示條（雙重保險）
+    if st.session_state.violations > 0:
+        st.error(f"⚠️ 目前已累計違規：{st.session_state.violations} / {MAX_VIOLATIONS} 次（滿 {MAX_VIOLATIONS} 次將自動強制交卷）")
+
     anti_cheat_js = f"""
     <div id="timer-box" style="
         background:#fff3cd; border:1px solid #ffe69c; color:#664d03;
@@ -563,6 +567,10 @@ elif st.session_state.stage == "quiz":
     <script>
     const parentDoc = window.parent.document;
     const parentWin = window.parent;
+    const maxV = {MAX_VIOLATIONS};
+
+    // 每次 rerun 都強制同步最新違規次數
+    parentWin._currentViolations = {st.session_state.violations};
 
     function clickHiddenButton(keyword) {{
         const buttons = parentDoc.querySelectorAll('button');
@@ -608,8 +616,8 @@ elif st.session_state.stage == "quiz":
     }});
     updateFsBtnText();
 
-    // 建立固定在螢幕正中央的警告彈窗（不管學生滑到哪一題都會蓋在正中間）
-    function showCenterWarning(count, maxCount) {{
+    // 固定在螢幕正中央的警告彈窗（掛在 parentWin 上，確保永遠呼叫得到最新版）
+    parentWin._showCenterWarning = function(count, maxCount) {{
         let overlay = parentDoc.getElementById('cheat-warning-overlay');
         if (!overlay) {{
             overlay = parentDoc.createElement('div');
@@ -618,8 +626,8 @@ elif st.session_state.stage == "quiz":
                 position: fixed;
                 top: 0; left: 0;
                 width: 100vw; height: 100vh;
-                background: rgba(0, 0, 0, 0.72);
-                z-index: 999999;
+                background: rgba(0, 0, 0, 0.75);
+                z-index: 9999999;
                 display: flex;
                 align-items: center;
                 justify-content: center;
@@ -670,7 +678,7 @@ elif st.session_state.stage == "quiz":
                 }}
             }};
         }}
-    }}
+    }};
 
     // 倒數計時器
     let remaining = {remaining_sec};
@@ -692,52 +700,38 @@ elif st.session_state.stage == "quiz":
         remaining -= 1;
     }}, 1000);
 
-    // 每次 rerun 都更新最新違規次數到 window，避免閉包抓到舊數字
-    parentWin._currentViolations = {st.session_state.violations};
-    const maxV = {MAX_VIOLATIONS};
+    // 違規回報函式
+    parentWin._reportViolation = function() {{
+        const now = Date.now();
+        if (parentWin._lastViolationTime && (now - parentWin._lastViolationTime < 2000)) return;
+        parentWin._lastViolationTime = now;
 
-    if (!parentWin._antiCheatBound) {{
-        parentWin._antiCheatBound = true;
-        parentWin._lastViolationTime = 0;
+        parentWin._currentViolations = (parentWin._currentViolations || 0) + 1;
+        parentWin._showCenterWarning(parentWin._currentViolations, maxV);
+        clickHiddenButton('VIOLATION_TRIGGER');
+    }};
 
-        parentWin._reportViolation = function() {{
-            const now = Date.now();
-            if (now - parentWin._lastViolationTime < 2000) return;  // 2秒冷卻防連扣
-            parentWin._lastViolationTime = now;
+    // 每次先清除舊的監聽器，再重新綁定最新的，保證不會失效
+    if (parentWin._onVisChange) parentDoc.removeEventListener('visibilitychange', parentWin._onVisChange);
+    if (parentWin._onBlur) parentWin.removeEventListener('blur', parentWin._onBlur);
+    if (parentWin._onFsChange) parentDoc.removeEventListener('fullscreenchange', parentWin._onFsChange);
+    if (parentWin._onBeforeUnload) parentWin.removeEventListener('beforeunload', parentWin._onBeforeUnload);
 
-            parentWin._currentViolations = (parentWin._currentViolations || 0) + 1;
-            showCenterWarning(parentWin._currentViolations, maxV);
-            clickHiddenButton('VIOLATION_TRIGGER');
-        }};
+    parentWin._onVisChange = () => {{ if (parentDoc.hidden) parentWin._reportViolation(); }};
+    parentWin._onBlur = () => {{ parentWin._reportViolation(); }};
+    parentWin._onFsChange = () => {{
+        updateFsBtnText();
+        if (!parentDoc.fullscreenElement) parentWin._reportViolation();
+    }};
+    parentWin._onBeforeUnload = (e) => {{ e.preventDefault(); e.returnValue = ''; }};
 
-        // 1. 切換分頁或跳去其他 App
-        parentDoc.addEventListener('visibilitychange', () => {{
-            if (parentDoc.hidden) parentWin._reportViolation();
-        }});
+    parentDoc.addEventListener('visibilitychange', parentWin._onVisChange);
+    parentWin.addEventListener('blur', parentWin._onBlur);
+    parentDoc.addEventListener('fullscreenchange', parentWin._onFsChange);
+    parentWin.addEventListener('beforeunload', parentWin._onBeforeUnload);
 
-        // 2. 視窗失去焦點（例如電腦開雙分割畫面偷查資料）
-        parentWin.addEventListener('blur', () => {{
-            parentWin._reportViolation();
-        }});
-
-        // 3. 退出全螢幕警告
-        parentDoc.addEventListener('fullscreenchange', () => {{
-            updateFsBtnText();
-            if (!parentDoc.fullscreenElement) {{
-                parentWin._reportViolation();
-            }}
-        }});
-
-        // 4. 防止誤按重新整理或上一頁跳轉離開
-        parentWin.addEventListener('beforeunload', (e) => {{
-            e.preventDefault();
-            e.returnValue = '';
-        }});
-
-        // 5. 停用右鍵與複製
-        parentDoc.addEventListener('contextmenu', (e) => e.preventDefault());
-        parentDoc.addEventListener('copy', (e) => e.preventDefault());
-    }}
+    parentDoc.oncontextmenu = (e) => e.preventDefault();
+    parentDoc.oncopy = (e) => e.preventDefault();
     </script>
     """
     components.html(anti_cheat_js, height=115)
