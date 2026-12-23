@@ -340,7 +340,8 @@ with st.sidebar:
     if not st.session_state.is_teacher:
         t_pwd = st.text_input("教師密碼", type="password")
         if st.button("登入後台"):
-            if t_pwd == st.secrets.get("teacher_password", "admin123"):
+            expected_pwd = str(st.secrets.get("ADMIN_PASSWORD", "1234")).strip()
+            if t_pwd.strip() == expected_pwd:
                 st.session_state.is_teacher = True
                 st.rerun()
             else:
@@ -501,13 +502,11 @@ if st.session_state.stage == "login":
 
             const btn = document.getElementById('confirm-fs-start-btn');
             btn.addEventListener('click', () => {
-                // 1. 趁使用者點擊當下立刻啟動全螢幕
                 const docEl = parentDoc.documentElement;
                 if (!parentDoc.fullscreenElement) {
                     if (docEl.requestFullscreen) docEl.requestFullscreen().catch(() => {});
                     else if (docEl.webkitRequestFullscreen) docEl.webkitRequestFullscreen();
                 }
-                // 2. 短暫延遲 150ms 後點擊隱藏按鈕進入測驗
                 btn.disabled = true;
                 btn.innerText = '正在進入考場...';
                 setTimeout(() => {
@@ -540,8 +539,6 @@ elif st.session_state.stage == "quiz":
         if st.session_state.violations >= MAX_VIOLATIONS:
             grade_and_submit(reason=f"⚠️ 切出畫面/退出全螢幕達 {MAX_VIOLATIONS} 次強制交卷")
             st.rerun()
-        else:
-            st.warning(f"⚠️ 警告：偵測到您切出作答畫面或退出全螢幕！（第 {st.session_state.violations}/{MAX_VIOLATIONS} 次）")
 
     # 隱藏觸發按鈕：時間到強制自動交卷（不受二次確認勾選框鎖定影響）
     if st.button("TIMEUP_TRIGGER", key="hidden_timeup_btn"):
@@ -611,6 +608,70 @@ elif st.session_state.stage == "quiz":
     }});
     updateFsBtnText();
 
+    // 建立固定在螢幕正中央的警告彈窗（不管學生滑到哪一題都會蓋在正中間）
+    function showCenterWarning(count, maxCount) {{
+        let overlay = parentDoc.getElementById('cheat-warning-overlay');
+        if (!overlay) {{
+            overlay = parentDoc.createElement('div');
+            overlay.id = 'cheat-warning-overlay';
+            overlay.style.cssText = `
+                position: fixed;
+                top: 0; left: 0;
+                width: 100vw; height: 100vh;
+                background: rgba(0, 0, 0, 0.72);
+                z-index: 999999;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                padding: 20px;
+                box-sizing: border-box;
+            `;
+            parentDoc.body.appendChild(overlay);
+        }}
+        overlay.style.display = 'flex';
+        const isFinal = count >= maxCount;
+        overlay.innerHTML = `
+            <div style="
+                background: #fff;
+                border: 4px solid #dc3545;
+                border-radius: 14px;
+                max-width: 440px;
+                width: 100%;
+                padding: 26px 24px;
+                text-align: center;
+                box-shadow: 0 12px 32px rgba(0,0,0,0.45);
+                font-family: -apple-system, BlinkMacSystemFont, 'Microsoft JhengHei', sans-serif;
+            ">
+                <div style="font-size: 46px; margin-bottom: 10px;">⚠️</div>
+                <div style="font-size: 22px; font-weight: bold; color: #dc3545; margin-bottom: 12px;">
+                    ${{isFinal ? '違規達上限，正在強制交卷！' : '偵測到切出畫面／退出全螢幕！'}}
+                </div>
+                <div style="font-size: 16px; color: #212529; line-height: 1.6; margin-bottom: 18px;">
+                    目前違規次數：<strong style="color:#dc3545; font-size:20px;">${{count}} / ${{maxCount}}</strong> 次<br>
+                    ${{isFinal ? '系統正在自動結算並送出您的試卷...' : '滿 ' + maxCount + ' 次系統將<strong>自動強制交卷</strong>！'}}
+                </div>
+                ${{isFinal ? '' : `
+                <button id="cheat-dismiss-btn" type="button" style="
+                    background: #dc3545; color: #fff; border: none;
+                    padding: 12px 24px; border-radius: 8px;
+                    font-size: 16px; font-weight: bold; cursor: pointer; width: 100%;
+                ">我知道了，回到全螢幕繼續作答</button>
+                `}}
+            </div>
+        `;
+        const dismissBtn = parentDoc.getElementById('cheat-dismiss-btn');
+        if (dismissBtn) {{
+            dismissBtn.onclick = () => {{
+                overlay.style.display = 'none';
+                const docEl = parentDoc.documentElement;
+                if (!parentDoc.fullscreenElement) {{
+                    if (docEl.requestFullscreen) docEl.requestFullscreen().catch(() => {{}});
+                    else if (docEl.webkitRequestFullscreen) docEl.webkitRequestFullscreen();
+                }}
+            }};
+        }}
+    }}
+
     // 倒數計時器
     let remaining = {remaining_sec};
     const timerBox = document.getElementById('timer-box');
@@ -631,33 +692,39 @@ elif st.session_state.stage == "quiz":
         remaining -= 1;
     }}, 1000);
 
-    // 防跳轉與防作弊事件（加上 2.5 秒冷卻時間避免一次切出重複扣 2 次）
+    // 每次 rerun 都更新最新違規次數到 window，避免閉包抓到舊數字
+    parentWin._currentViolations = {st.session_state.violations};
+    const maxV = {MAX_VIOLATIONS};
+
     if (!parentWin._antiCheatBound) {{
         parentWin._antiCheatBound = true;
-        let lastViolationTime = 0;
+        parentWin._lastViolationTime = 0;
 
-        function reportViolation() {{
+        parentWin._reportViolation = function() {{
             const now = Date.now();
-            if (now - lastViolationTime < 2500) return;
-            lastViolationTime = now;
+            if (now - parentWin._lastViolationTime < 2000) return;  // 2秒冷卻防連扣
+            parentWin._lastViolationTime = now;
+
+            parentWin._currentViolations = (parentWin._currentViolations || 0) + 1;
+            showCenterWarning(parentWin._currentViolations, maxV);
             clickHiddenButton('VIOLATION_TRIGGER');
-        }}
+        }};
 
         // 1. 切換分頁或跳去其他 App
         parentDoc.addEventListener('visibilitychange', () => {{
-            if (parentDoc.hidden) reportViolation();
+            if (parentDoc.hidden) parentWin._reportViolation();
         }});
 
         // 2. 視窗失去焦點（例如電腦開雙分割畫面偷查資料）
         parentWin.addEventListener('blur', () => {{
-            reportViolation();
+            parentWin._reportViolation();
         }});
 
         // 3. 退出全螢幕警告
         parentDoc.addEventListener('fullscreenchange', () => {{
             updateFsBtnText();
             if (!parentDoc.fullscreenElement) {{
-                reportViolation();
+                parentWin._reportViolation();
             }}
         }});
 
@@ -674,9 +741,6 @@ elif st.session_state.stage == "quiz":
     </script>
     """
     components.html(anti_cheat_js, height=115)
-
-    if st.session_state.violations > 0:
-        st.warning(f"⚠️ 目前已累計違規（切出畫面/退出全螢幕）：{st.session_state.violations} / {MAX_VIOLATIONS} 次（滿 {MAX_VIOLATIONS} 次將自動強制交卷）")
 
     for sec in st.session_state.exam_sections:
         st.divider()
