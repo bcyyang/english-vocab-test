@@ -506,7 +506,10 @@ if st.session_state.stage == "login":
                 try {
                     if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) {
                         const req = docEl.requestFullscreen || docEl.webkitRequestFullscreen || docEl.mozRequestFullScreen || docEl.msRequestFullscreen;
-                        if (req) req.call(docEl).catch(() => {});
+                        if (req) {
+                            const p = req.call(docEl);
+                            if (p && p.catch) p.catch(() => {});
+                        }
                     }
                 } catch (err) {}
                 btn.disabled = true;
@@ -601,6 +604,7 @@ elif st.session_state.stage == "quiz":
     // 全螢幕狀態顯示與備用按鈕
     const fsBtn = document.getElementById('fs-btn');
     function updateFsBtnText() {{
+        if (!fsBtn) return;
         if (parentDoc.fullscreenElement || parentDoc.webkitFullscreenElement) {{
             fsBtn.innerText = '✅ 已在全螢幕保護模式中';
             fsBtn.style.background = '#198754';
@@ -609,20 +613,25 @@ elif st.session_state.stage == "quiz":
             fsBtn.style.background = '#0d6efd';
         }}
     }}
-    fsBtn.addEventListener('click', () => {{
-        const docEl = parentDoc.documentElement;
-        try {{
-            if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) {{
-                const req = docEl.requestFullscreen || docEl.webkitRequestFullscreen || docEl.mozRequestFullScreen || docEl.msRequestFullscreen;
-                if (req) req.call(docEl).catch(err => console.log("Fullscreen blocked:", err));
+    if (fsBtn) {{
+        fsBtn.addEventListener('click', () => {{
+            const docEl = parentDoc.documentElement;
+            try {{
+                if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) {{
+                    const req = docEl.requestFullscreen || docEl.webkitRequestFullscreen || docEl.mozRequestFullScreen || docEl.msRequestFullscreen;
+                    if (req) {{
+                        const p = req.call(docEl);
+                        if (p && p.catch) p.catch(err => console.log("Fullscreen blocked:", err));
+                    }}
+                }}
+            }} catch (err) {{
+                console.log("Fullscreen error:", err);
             }}
-        }} catch (err) {{
-            console.log("Fullscreen error:", err);
-        }}
-    }});
-    updateFsBtnText();
+        }});
+        updateFsBtnText();
+    }}
 
-    // 固定在螢幕正中央的警告彈窗（掛在 parentWin 上，確保永遠呼叫得到最新版）
+    // 固定在螢幕正中央的警告彈窗（不依賴 iframe 內的函式，確保絕對秒關不卡死）
     parentWin._showCenterWarning = function(count, maxCount) {{
         let overlay = parentDoc.getElementById('cheat-warning-overlay');
         if (!overlay) {{
@@ -665,36 +674,37 @@ elif st.session_state.stage == "quiz":
                     ${{isFinal ? '系統正在自動結算並送出您的試卷...' : '滿 ' + maxCount + ' 次系統將<strong>自動強制交卷</strong>！'}}
                 </div>
                 ${{isFinal ? '' : `
-                <button id="cheat-dismiss-btn" type="button" style="
-                    background: #dc3545; color: #fff; border: none;
-                    padding: 12px 24px; border-radius: 8px;
-                    font-size: 16px; font-weight: bold; cursor: pointer; width: 100%;
-                ">我知道了，回到全螢幕繼續作答</button>
+                <button id="cheat-dismiss-btn" type="button"
+                    onclick="var ov=document.getElementById('cheat-warning-overlay'); if(ov) ov.style.display='none';"
+                    style="
+                        background: #dc3545; color: #fff; border: none;
+                        padding: 12px 24px; border-radius: 8px;
+                        font-size: 16px; font-weight: bold; cursor: pointer; width: 100%;
+                    ">我知道了，回到全螢幕繼續作答</button>
                 `}}
             </div>
         `;
         const dismissBtn = parentDoc.getElementById('cheat-dismiss-btn');
         if (dismissBtn) {{
             dismissBtn.onclick = function(e) {{
-                e.preventDefault();
-                e.stopPropagation();
+                // 1. 優先且保證關閉警告彈窗，絕對不卡死
+                if (e) {{
+                    e.preventDefault();
+                    e.stopPropagation();
+                }}
+                overlay.style.display = 'none';
 
-                // 1. 立即觸發全螢幕（放在點擊事件的最前面，避免瀏覽器視為非使用者操作）
-                const docEl = parentDoc.documentElement;
+                // 2. 接著嘗試拉回全螢幕（就算瀏覽器阻擋也不會影響關閉彈窗）
                 try {{
+                    const docEl = parentDoc.documentElement;
                     if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) {{
                         const req = docEl.requestFullscreen || docEl.webkitRequestFullscreen || docEl.mozRequestFullScreen || docEl.msRequestFullscreen;
                         if (req) {{
-                            req.call(docEl).catch(err => console.log("Fullscreen request blocked:", err));
+                            const p = req.call(docEl);
+                            if (p && p.catch) p.catch(() => {{}});
                         }}
                     }}
-                }} catch (err) {{
-                    console.log("Fullscreen error:", err);
-                }}
-
-                // 2. 關閉警告彈窗
-                overlay.style.display = 'none';
-                updateFsBtnText();
+                }} catch (err) {{}}
             }};
         }}
     }};
@@ -733,13 +743,15 @@ elif st.session_state.stage == "quiz":
     // 每次先清除舊的監聽器，再重新綁定最新的，保證不會失效
     if (parentWin._onVisChange) parentDoc.removeEventListener('visibilitychange', parentWin._onVisChange);
     if (parentWin._onBlur) parentWin.removeEventListener('blur', parentWin._onBlur);
-    if (parentWin._onFsChange) parentDoc.removeEventListener('fullscreenchange', parentWin._onFsChange);
+    if (parentWin._onFsChange) {{
+        parentDoc.removeEventListener('fullscreenchange', parentWin._onFsChange);
+        parentDoc.removeEventListener('webkitfullscreenchange', parentWin._onFsChange);
+    }}
     if (parentWin._onBeforeUnload) parentWin.removeEventListener('beforeunload', parentWin._onBeforeUnload);
 
     parentWin._onVisChange = () => {{ if (parentDoc.hidden) parentWin._reportViolation(); }};
     parentWin._onBlur = () => {{ parentWin._reportViolation(); }};
     parentWin._onFsChange = () => {{
-        updateFsBtnText();
         if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) parentWin._reportViolation();
     }};
     parentWin._onBeforeUnload = (e) => {{ e.preventDefault(); e.returnValue = ''; }};
