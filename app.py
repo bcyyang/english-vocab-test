@@ -12,7 +12,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v3.5 (2026-12-23)"
+APP_VERSION = "v3.6 (2026-12-24)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -132,8 +132,8 @@ def render_sound_test_widget():
     html = """
     <div style="
         background:#eef6ff; border:1px solid #b6d4fe; border-radius:10px;
-        padding:12px 16px; margin-bottom:6px;
-        display:flex; align-items:center; flex-wrap:wrap; gap:12px;
+        padding:10px 14px; margin-bottom:4px; box-sizing:border-box;
+        display:flex; align-items:center; flex-wrap:wrap; gap:10px;
         font-family:-apple-system,BlinkMacSystemFont,'Microsoft JhengHei',sans-serif;">
         <button id="test-sound-btn" type="button" style="
             background:#0d6efd; color:#fff; border:none; border-radius:8px;
@@ -198,7 +198,7 @@ def render_sound_test_widget():
     })();
     </script>
     """
-    components.html(html, height=74)
+    components.html(html, height=130, scrolling=True)
 
 def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 1):
     """自訂防作弊聽力播放器（外層持久化版本）：將 Audio 物件掛載於 window.parent，避免頁面 rerun / 跳轉 / 違規視窗打斷播放"""
@@ -446,10 +446,17 @@ def append_row_with_retry(worksheet_name, row_values, max_retries=5):
     return False
 
 # ================= 試卷組裝 =================
+def get_first_value(row: dict, candidates: list, default=""):
+    """依候選欄位名稱依序取值，相容新舊題庫（例如單字測驗、聽力閱讀測驗）"""
+    for c in candidates:
+        if c in row and str(row[c]).strip() != "":
+            return str(row[c]).strip()
+    return default
+
 def build_exam_sections(raw_rows):
     def sort_key(row):
-        sec_raw = str(row.get("大題編號", "1")).strip()
-        q_raw = str(row.get("題號", "0")).strip()
+        sec_raw = get_first_value(row, ["大題編號", "大題", "Section", "Part"], "1")
+        q_raw = get_first_value(row, ["題號", "編號", "No", "Q"], "0")
         sec_num = int(re.sub(r"\D", "", sec_raw)) if re.search(r"\d", sec_raw) else 999
         q_num = int(re.sub(r"\D", "", q_raw)) if re.search(r"\d", q_raw) else 999
         return (sec_num, sec_raw, q_num, q_raw)
@@ -461,8 +468,8 @@ def build_exam_sections(raw_rows):
     global_idx = 0
 
     for row in sorted_rows:
-        sec_id = str(row.get("大題編號", "1")).strip() or "1"
-        sec_name = str(row.get("大題名稱", f"第 {sec_id} 大題")).strip() or f"第 {sec_id} 大題"
+        sec_id = get_first_value(row, ["大題編號", "大題", "Section", "Part"], "1")
+        sec_name = get_first_value(row, ["大題名稱", "大題標題", "類型", "題型"], f"第 {sec_id} 大題")
         sec_key = f"{sec_id}__{sec_name}"
 
         if sec_key not in sections_map:
@@ -474,7 +481,7 @@ def build_exam_sections(raw_rows):
             }
             sections_order.append(sec_key)
 
-        shared = str(row.get("共享內容", "")).strip()
+        shared = get_first_value(row, ["共享內容", "音檔連結", "音檔網址", "文章", "文章內容"], "")
         passage_text = ""
         if shared:
             if is_audio_link(shared):
@@ -483,26 +490,49 @@ def build_exam_sections(raw_rows):
             else:
                 passage_text = shared
 
-        img_url = str(row.get("圖片網址", "")).strip()
+        img_url = get_first_value(row, ["圖片網址", "圖片", "圖片連結"], "")
 
+        # 相容多種題目內容欄位名稱（含舊版單字測驗）
+        prompt_text = get_first_value(
+            row,
+            ["題目內容", "題目", "題幹", "英文題目", "中文提示", "提示", "問題", "Question", "Prompt"],
+            ""
+        )
+
+        # 收集選項
         opt_dict = {}
         for letter in ["A", "B", "C", "D"]:
-            val = str(row.get(f"選項{letter}", "")).strip()
+            val = get_first_value(row, [f"選項{letter}", f"Option{letter}", letter], "")
             if val:
                 opt_dict[letter] = val
 
-        ans_letter = str(row.get("正解", "")).strip().upper()
-        correct_text = opt_dict.get(ans_letter, "")
-        if not correct_text and ans_letter in [v.upper() for v in opt_dict.values()]:
-            correct_text = str(row.get("正解", "")).strip()
+        ans_raw = get_first_value(row, ["正解", "答案", "正確答案", "標準答案", "Answer"], "")
+        q_type_raw = get_first_value(row, ["題型", "作答方式", "Type"], "")
 
-        options_list = list(opt_dict.values())
-        # 若選項內容本身就是 A/B/C/D（或 (A)/(B)/(C)/(D)），固定照順序排列不打亂
-        normalized_opts = [re.sub(r"[\s()（）\[\].．、]", "", o).upper() for o in options_list]
-        if normalized_opts != ["A", "B", "C", "D"][:len(normalized_opts)]:
-            random.shuffle(options_list)
+        # 自動判斷是否為填空題：明確標記「填空」/「填寫」/「拼寫」，或沒有任何 A/B/C/D 選項
+        is_fill = (
+            any(k in q_type_raw for k in ["填空", "填寫", "拼字", "拼寫", "簡答", "fill", "FILL", "text"])
+            or len(opt_dict) == 0
+        )
 
-        pts_raw = str(row.get("配分", "")).strip()
+        if is_fill:
+            q_type = "fill"
+            options_list = []
+            correct_text = ans_raw
+        else:
+            q_type = "mc"
+            ans_letter = ans_raw.upper()
+            correct_text = opt_dict.get(ans_letter, "")
+            if not correct_text and ans_letter in [v.upper() for v in opt_dict.values()]:
+                correct_text = ans_raw
+
+            options_list = list(opt_dict.values())
+            # 若選項內容本身就是 A/B/C/D（或 (A)/(B)/(C)/(D)），固定照順序排列不打亂
+            normalized_opts = [re.sub(r"[\s()（）\[\].．、]", "", o).upper() for o in options_list]
+            if normalized_opts != ["A", "B", "C", "D"][:len(normalized_opts)]:
+                random.shuffle(options_list)
+
+        pts_raw = get_first_value(row, ["配分", "分數", "Points"], "")
         try:
             pts = float(pts_raw) if pts_raw else 1.0
         except ValueError:
@@ -510,8 +540,9 @@ def build_exam_sections(raw_rows):
 
         sections_map[sec_key]["questions"].append({
             "q_idx": global_idx,
-            "q_num": str(row.get("題號", global_idx + 1)).strip(),
-            "prompt": str(row.get("題目內容", "")).strip(),
+            "q_num": get_first_value(row, ["題號", "編號", "No", "Q"], str(global_idx + 1)),
+            "q_type": q_type,
+            "prompt": prompt_text,
             "passage": passage_text,
             "image_url": img_url,
             "options": options_list,
@@ -568,7 +599,10 @@ def grade_and_submit(reason="正常交卷"):
             max_pts += pts
             u_ans = str(answers.get(q["q_idx"], "")).strip()
             c_ans = str(q["correct_text"]).strip()
-            is_right = (u_ans == c_ans) and (c_ans != "")
+            if q.get("q_type") == "fill":
+                is_right = (u_ans.lower() == c_ans.lower()) and (c_ans != "")
+            else:
+                is_right = (u_ans == c_ans) and (c_ans != "")
             if is_right:
                 correct_count += 1
                 earned_pts += pts
@@ -748,6 +782,7 @@ with st.sidebar:
             sel_bank = st.selectbox("切換本次題庫分頁", bank_list, index=bank_idx)
             sel_title = st.text_input("測驗名稱（寫入成績紀錄用）", value=cur_set.get("測驗名稱", "115-1 期末考"))
             sel_dur = st.number_input("作答時間（分鐘）", min_value=1, max_value=180, value=int(cur_set.get("測驗時間_分鐘", "60")))
+            sel_max_attempts = st.number_input("每人最多可考次數（0 = 不限）", min_value=0, max_value=20, value=int(cur_set.get("最多考試次數", "1")))
             sel_open = st.checkbox("開放學生登入作答", value=cur_set.get("開放測驗", "TRUE").upper() in ("TRUE", "YES", "1", "是"))
             sel_review = st.checkbox("開放學生檢討答案", value=cur_set.get("開放檢討答案", "FALSE").upper() in ("TRUE", "YES", "1", "是"))
             save_btn = st.form_submit_button("💾 儲存設定並立即套用", use_container_width=True)
@@ -759,6 +794,7 @@ with st.sidebar:
                     "目前題庫分頁": sel_bank,
                     "測驗名稱": sel_title.strip() or sel_bank,
                     "測驗時間_分鐘": str(sel_dur),
+                    "最多考試次數": str(sel_max_attempts),
                     "開放測驗": "TRUE" if sel_open else "FALSE",
                     "開放檢討答案": "TRUE" if sel_review else "FALSE"
                 })
@@ -773,6 +809,28 @@ with st.sidebar:
         if st.button("登出教師模式", use_container_width=True):
             st.session_state.is_teacher = False
             st.rerun()
+
+        st.divider()
+        st.subheader("📥 已繳交名單（最新在最上）")
+        if st.button("🔄 重新整理繳交名單", use_container_width=True):
+            load_sheet_data.clear()
+            st.rerun()
+        try:
+            rec_rows = load_sheet_data("成績紀錄")
+            if rec_rows:
+                df_rec = pd.DataFrame(rec_rows)
+                cur_exam_name = cur_set.get("測驗名稱", "").strip()
+                if cur_exam_name and "測驗名稱" in df_rec.columns:
+                    df_rec = df_rec[df_rec["測驗名稱"].astype(str).str.strip() == cur_exam_name]
+                # 反向排序：最後繳交的排在最上面
+                df_rec = df_rec.iloc[::-1].reset_index(drop=True)
+                st.caption(f"目前共有 **{len(df_rec)}** 筆繳交紀錄")
+                show_cols = [c for c in ["交卷時間", "時間", "學號", "姓名", "得分", "分數"] if c in df_rec.columns]
+                st.dataframe(df_rec[show_cols] if show_cols else df_rec, use_container_width=True, hide_index=True, height=280)
+            else:
+                st.caption("目前尚無繳交紀錄。")
+        except Exception as e:
+            st.caption(f"讀取成績紀錄失敗：{e}")
 
     st.divider()
     st.caption(f"系統版本：{APP_VERSION}")
@@ -793,7 +851,7 @@ if st.session_state.stage == "login":
         st.warning("🔒 目前尚未開放測驗，請等候老師宣布開始。")
         st.stop()
 
-    st.caption(f"作答限時：**{duration_min} 分鐘** ｜ 本次測驗包含聽力播放，**請先戴上耳機並點擊下方測試音量**。")
+    st.caption(f"作答限時：**{duration_min} 分鐘** ｜ 本次測驗若包含聽力播放請先戴上耳機並點擊下方測試音量。")
     render_sound_test_widget()
 
     if st.session_state.pending_student is None:
@@ -816,6 +874,21 @@ if st.session_state.stage == "login":
                 if not student_row:
                     st.error(f"在「{roster_sheet}」中找不到此學號，請確認是否輸入正確或舉手告知老師。")
                 else:
+                    max_attempts = int(settings.get("最多考試次數", "1"))
+                    if max_attempts > 0:
+                        try:
+                            rec_rows = load_sheet_data("成績紀錄")
+                            taken = sum(
+                                1 for r in rec_rows
+                                if str(r.get("學號", "")).strip().upper() == sid_input
+                                and str(r.get("測驗名稱", "")).strip() == exam_title.strip()
+                            )
+                        except Exception:
+                            taken = 0
+                        if taken >= max_attempts:
+                            st.error(f"⚠️ 您已完成本測驗 **{taken} 次**（上限 {max_attempts} 次），無法再次進入作答。")
+                            st.stop()
+
                     st.session_state.pending_student = {
                         "id": sid_input,
                         "name": str(student_row.get("姓名", "")).strip(),
@@ -1218,16 +1291,26 @@ elif st.session_state.stage == "quiz":
                 q_label += f"：{q['prompt']}"
             q_label += f"  `({q['points']:g} 分)`"
 
-            prev_val = st.session_state.user_answers.get(q["q_idx"], None)
-            prev_idx = q["options"].index(prev_val) if prev_val in q["options"] else None
+            if q.get("q_type") == "fill":
+                prev_val = str(st.session_state.user_answers.get(q["q_idx"], ""))
+                ans_input = st.text_input(
+                    q_label,
+                    value=prev_val,
+                    placeholder="請輸入答案",
+                    key=f"q_{q['q_idx']}"
+                )
+                st.session_state.user_answers[q["q_idx"]] = ans_input.strip()
+            else:
+                prev_val = st.session_state.user_answers.get(q["q_idx"], None)
+                prev_idx = q["options"].index(prev_val) if prev_val in q["options"] else None
 
-            choice = st.radio(
-                q_label,
-                options=q["options"],
-                index=prev_idx,
-                key=f"q_{q['q_idx']}"
-            )
-            st.session_state.user_answers[q["q_idx"]] = choice if choice is not None else ""
+                choice = st.radio(
+                    q_label,
+                    options=q["options"],
+                    index=prev_idx,
+                    key=f"q_{q['q_idx']}"
+                )
+                st.session_state.user_answers[q["q_idx"]] = choice if choice is not None else ""
 
     st.divider()
 
