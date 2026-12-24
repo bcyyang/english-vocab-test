@@ -12,7 +12,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v3.7 (2026-12-24)"
+APP_VERSION = "v3.8 (2026-12-24)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -1053,8 +1053,8 @@ elif st.session_state.stage == "quiz":
                 const wrap = b.closest('div[data-testid="stButton"]') || b;
                 wrap.style.position = 'fixed';
                 wrap.style.left = '-9999px';
-                wrap.style.opacity = '0';
-                wrap.style.pointerEvents = 'none';
+                wrap.style.opacity = '1';
+                wrap.style.pointerEvents = 'auto';
             }}
         }});
     }}
@@ -1229,8 +1229,14 @@ elif st.session_state.stage == "quiz":
         parentDoc.body.appendChild(overlay);
 
         const confirmBtn = parentDoc.getElementById('fs-lock-confirm-btn');
+        let clickingLock = false;
         confirmBtn.onclick = () => {{
-            parentWin._lastViolationTime = Date.now() + 3000;
+            if (clickingLock) return;
+            clickingLock = true;
+            confirmBtn.disabled = true;
+            confirmBtn.innerText = '處理中...';
+
+            parentWin._lastViolationTime = Date.now() + 3500;
             if (!isFinal) {{
                 try {{
                     const docEl = parentDoc.documentElement;
@@ -1243,11 +1249,31 @@ elif st.session_state.stage == "quiz":
                     }}
                 }} catch (err) {{}}
             }}
-            parentDoc.querySelectorAll('#fs-lock-overlay').forEach(el => el.remove());
-            setTimeout(updateHudFsBtn, 300);
-            setTimeout(() => {{
-                clickHiddenButton('VIOLATION_TRIGGER');
-            }}, 600);
+
+            function removeOverlaySafely() {{
+                parentDoc.querySelectorAll('#fs-lock-overlay').forEach(el => el.remove());
+                updateHudFsBtn();
+            }}
+
+            let tries = 0;
+            function triggerWithRetry() {{
+                tries += 1;
+                const buttons = Array.from(parentDoc.querySelectorAll('button'));
+                const target = buttons.find(b => ((b.innerText || b.textContent || '').trim()).includes('VIOLATION_TRIGGER'));
+                if (target) {{
+                    target.disabled = false;
+                    target.click();
+                    setTimeout(removeOverlaySafely, 350);
+                }} else if (tries < 3) {{
+                    setTimeout(triggerWithRetry, 300);
+                }} else {{
+                    removeOverlaySafely();
+                }}
+            }}
+
+            setTimeout(triggerWithRetry, 180);
+            // 保險計時器：若 2.5 秒後仍殘留遮罩，強制移除避免卡死
+            setTimeout(removeOverlaySafely, 2500);
         }};
     }};
 
