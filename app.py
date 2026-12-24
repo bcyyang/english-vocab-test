@@ -12,7 +12,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v3.6 (2026-12-24)"
+APP_VERSION = "v3.7 (2026-12-24)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -492,12 +492,18 @@ def build_exam_sections(raw_rows):
 
         img_url = get_first_value(row, ["圖片網址", "圖片", "圖片連結"], "")
 
-        # 相容多種題目內容欄位名稱（含舊版單字測驗）
+        # 相容多種題目內容欄位名稱（含舊版單字測驗的「句子」欄）
         prompt_text = get_first_value(
             row,
-            ["題目內容", "題目", "題幹", "英文題目", "中文提示", "提示", "問題", "Question", "Prompt"],
+            ["題目內容", "句子", "題目", "題幹", "英文題目", "中文提示", "提示", "問題", "Question", "Prompt"],
             ""
         )
+        ans_check = get_first_value(row, ["正解", "答案", "正確答案", "標準答案", "Answer"], "")
+        # 跳過異常重複標題列（例如 Unit 10 第 2 列）或空白列
+        if not prompt_text and not ans_check:
+            continue
+        if prompt_text.strip() in ("完整例句（原句＋新增提示句）", "句子", "題目內容") or ans_check.strip() in ("目標單字", "正解"):
+            continue
 
         # 收集選項
         opt_dict = {}
@@ -551,7 +557,18 @@ def build_exam_sections(raw_rows):
         })
         global_idx += 1
 
-    return [sections_map[k] for k in sections_order]
+    sections_list = [sections_map[k] for k in sections_order]
+    # 若題庫本身沒有「配分」欄位（所有題目都套用預設 1 分），自動改以 100 分平均配分
+    has_explicit_pts = any(
+        get_first_value(r, ["配分", "分數", "Points"], "") != ""
+        for r in sorted_rows
+    )
+    if not has_explicit_pts and global_idx > 0:
+        avg_pts = round(100.0 / global_idx, 1)
+        for sec in sections_list:
+            for q in sec["questions"]:
+                q["points"] = avg_pts
+    return sections_list
 
 # ================= Session State 初始化 =================
 defaults = {
@@ -825,7 +842,7 @@ with st.sidebar:
                 # 反向排序：最後繳交的排在最上面
                 df_rec = df_rec.iloc[::-1].reset_index(drop=True)
                 st.caption(f"目前共有 **{len(df_rec)}** 筆繳交紀錄")
-                show_cols = [c for c in ["交卷時間", "時間", "學號", "姓名", "得分", "分數"] if c in df_rec.columns]
+                show_cols = [c for c in ["交卷時間", "時間", "學號", "姓名", "總分", "得分", "分數"] if c in df_rec.columns]
                 st.dataframe(df_rec[show_cols] if show_cols else df_rec, use_container_width=True, hide_index=True, height=280)
             else:
                 st.caption("目前尚無繳交紀錄。")
