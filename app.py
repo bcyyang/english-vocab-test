@@ -12,7 +12,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v3.8 (2026-12-24)"
+APP_VERSION = "v3.9 (2026-12-24)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -1233,47 +1233,50 @@ elif st.session_state.stage == "quiz":
         confirmBtn.onclick = () => {{
             if (clickingLock) return;
             clickingLock = true;
-            confirmBtn.disabled = true;
-            confirmBtn.innerText = '處理中...';
 
-            parentWin._lastViolationTime = Date.now() + 3500;
-            if (!isFinal) {{
-                try {{
-                    const docEl = parentDoc.documentElement;
-                    if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) {{
-                        const req = docEl.requestFullscreen || docEl.webkitRequestFullscreen || docEl.mozRequestFullScreen || docEl.msRequestFullscreen;
-                        if (req) {{
-                            const p = req.call(docEl);
-                            if (p && p.catch) p.catch(() => {{}});
-                        }}
-                    }}
-                }} catch (err) {{}}
-            }}
+            // 1. 立即設定 5 秒冷卻期，避免重新進入全螢幕瞬間再次誤觸違規
+            parentWin._lastViolationTime = Date.now() + 5000;
 
-            function removeOverlaySafely() {{
+            // 2. 立刻移除遮罩，絕對不讓畫面卡在警告視窗
+            try {{
                 parentDoc.querySelectorAll('#fs-lock-overlay').forEach(el => el.remove());
-                updateHudFsBtn();
+            }} catch (err) {{}}
+
+            // 3. 若非最後一次違規，非同步嘗試回到全螢幕（失敗也不阻塞）
+            if (!isFinal) {{
+                setTimeout(() => {{
+                    try {{
+                        const docEl = parentDoc.documentElement;
+                        if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) {{
+                            const req = docEl.requestFullscreen || docEl.webkitRequestFullscreen || docEl.mozRequestFullScreen || docEl.msRequestFullscreen;
+                            if (req) {{
+                                const p = req.call(docEl);
+                                if (p && p.catch) p.catch(() => {{}});
+                            }}
+                        }}
+                    }} catch (err) {{}}
+                    updateHudFsBtn();
+                }}, 50);
             }}
 
+            // 4. 觸發隱藏的 VIOLATION_TRIGGER 按鈕，重試最多 3 次
             let tries = 0;
             function triggerWithRetry() {{
                 tries += 1;
-                const buttons = Array.from(parentDoc.querySelectorAll('button'));
-                const target = buttons.find(b => ((b.innerText || b.textContent || '').trim()).includes('VIOLATION_TRIGGER'));
-                if (target) {{
-                    target.disabled = false;
-                    target.click();
-                    setTimeout(removeOverlaySafely, 350);
-                }} else if (tries < 3) {{
-                    setTimeout(triggerWithRetry, 300);
-                }} else {{
-                    removeOverlaySafely();
+                try {{
+                    const buttons = Array.from(parentDoc.querySelectorAll('button'));
+                    const target = buttons.find(b => ((b.innerText || b.textContent || '').trim()).includes('VIOLATION_TRIGGER'));
+                    if (target) {{
+                        target.disabled = false;
+                        target.click();
+                        return;
+                    }}
+                }} catch (err) {{}}
+                if (tries < 3) {{
+                    setTimeout(triggerWithRetry, 250);
                 }}
             }}
-
-            setTimeout(triggerWithRetry, 180);
-            // 保險計時器：若 2.5 秒後仍殘留遮罩，強制移除避免卡死
-            setTimeout(removeOverlaySafely, 2500);
+            setTimeout(triggerWithRetry, 100);
         }};
     }};
 
