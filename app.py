@@ -12,7 +12,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v3.11 (2026-12-24)"
+APP_VERSION = "v3.12 (2026-12-24)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -431,7 +431,7 @@ def update_setting_in_sheet(updates: dict):
             ws.append_row([k, str(v)])
 
 def append_row_with_retry(worksheet_name, row_values, max_retries=5):
-    time.sleep(random.uniform(0.3, 1.5))
+    time.sleep(random.uniform(0.05, 0.25))
     sh = get_spreadsheet()
     ws = sh.worksheet(worksheet_name)
     for attempt in range(max_retries):
@@ -1061,6 +1061,27 @@ elif st.session_state.stage == "quiz":
     hideTriggerButtons();
     setInterval(hideTriggerButtons, 800);
 
+    parentWin._stopAllExamAudio = function() {{
+        try {{
+            if (parentWin._audioObjects) {{
+                Object.keys(parentWin._audioObjects).forEach(pid => {{
+                    const a = parentWin._audioObjects[pid];
+                    if (a) {{
+                        try {{
+                            a.pause();
+                            a.currentTime = 0;
+                            a.src = "";
+                            if (a.load) a.load();
+                        }} catch (err) {{}}
+                    }}
+                }});
+                parentWin._audioObjects = {{}};
+            }}
+            parentWin._audioPlayingFlags = {{}};
+            parentWin._audioFinishedFlags = {{}};
+        }} catch (err) {{}}
+    }};
+
     parentWin._enterExamFullscreen = function() {{
         parentWin._lastViolationTime = Date.now() + 3000;
         const docEl = parentDoc.documentElement;
@@ -1237,10 +1258,17 @@ elif st.session_state.stage == "quiz":
             // 1. 立即設定 5 秒冷卻期，避免重新進入全螢幕瞬間再次誤觸違規
             parentWin._lastViolationTime = Date.now() + 1500;
 
-            // 2. 立刻移除遮罩，絕對不讓畫面卡在警告視窗
-            try {{
-                parentDoc.querySelectorAll('#fs-lock-overlay').forEach(el => el.remove());
-            }} catch (err) {{}}
+            // 2. 若已達上限，立刻停音檔、清 HUD 與遮罩，避免畫面卡住
+            if (isFinal) {{
+                try {{ parentWin._stopAllExamAudio(); }} catch (err) {{}}
+                try {{
+                    parentDoc.querySelectorAll('#fs-lock-overlay, #cheat-warning-overlay, #fixed-exam-hud').forEach(el => el.remove());
+                }} catch (err) {{}}
+            }} else {{
+                try {{
+                    parentDoc.querySelectorAll('#fs-lock-overlay').forEach(el => el.remove());
+                }} catch (err) {{}}
+            }}
 
             // 3. 若非最後一次違規，非同步嘗試回到全螢幕（失敗也不阻塞）
             if (!isFinal) {{
@@ -1277,6 +1305,15 @@ elif st.session_state.stage == "quiz":
                 }}
             }}
             setTimeout(triggerWithRetry, 100);
+            if (isFinal) {{
+                setTimeout(() => {{
+                    try {{
+                        if (parentDoc.getElementById('fixed-exam-hud') || parentDoc.getElementById('fs-lock-overlay')) {{
+                            parentWin.location.reload();
+                        }}
+                    }} catch (err) {{}}
+                }}, 4000);
+            }}
         }};
     }};
 
@@ -1293,8 +1330,16 @@ elif st.session_state.stage == "quiz":
         parentWin._currentViolations = nextCount;
         parentWin._showViolationLock(nextCount);
 
-        // 若已達上限，同步觸發後端強制交卷
+        // 若已達上限，立即停止音檔並同步觸發後端強制交卷
         if (nextCount >= maxV) {{
+            try {{ parentWin._stopAllExamAudio(); }} catch (err) {{}}
+            if (parentWin._examCountdown) clearInterval(parentWin._examCountdown);
+            if (parentWin._onVisChange) parentDoc.removeEventListener('visibilitychange', parentWin._onVisChange);
+            if (parentWin._onBlur) parentWin.removeEventListener('blur', parentWin._onBlur);
+            if (parentWin._onFsChange) {{
+                parentDoc.removeEventListener('fullscreenchange', parentWin._onFsChange);
+                parentDoc.removeEventListener('webkitfullscreenchange', parentWin._onFsChange);
+            }}
             setTimeout(() => {{
                 const buttons = Array.from(parentDoc.querySelectorAll('button'));
                 const target = buttons.find(b => ((b.innerText || b.textContent || '').trim()).includes('VIOLATION_TRIGGER'));
@@ -1303,7 +1348,7 @@ elif st.session_state.stage == "quiz":
                     target.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true }}));
                     target.click();
                 }}
-            }}, 200);
+            }}, 150);
         }}
     }};
 
