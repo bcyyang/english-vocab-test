@@ -12,7 +12,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v3.10 (2026-12-24)"
+APP_VERSION = "v3.11 (2026-12-24)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -1268,7 +1268,7 @@ elif st.session_state.stage == "quiz":
                     const target = buttons.find(b => ((b.innerText || b.textContent || '').trim()).includes('VIOLATION_TRIGGER'));
                     if (target) {{
                         target.disabled = false;
-                        target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); target.click();
+                        target.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true }})); target.click();
                         return;
                     }}
                 }} catch (err) {{}}
@@ -1301,7 +1301,7 @@ elif st.session_state.stage == "quiz":
                 if (target) {{
                     target.disabled = false;
                     target.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true }}));
-                    target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); target.click();
+                    target.click();
                 }}
             }}, 200);
         }}
