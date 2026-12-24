@@ -12,7 +12,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v3.9 (2026-12-24)"
+APP_VERSION = "v3.10 (2026-12-24)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -1235,7 +1235,7 @@ elif st.session_state.stage == "quiz":
             clickingLock = true;
 
             // 1. 立即設定 5 秒冷卻期，避免重新進入全螢幕瞬間再次誤觸違規
-            parentWin._lastViolationTime = Date.now() + 5000;
+            parentWin._lastViolationTime = Date.now() + 1500;
 
             // 2. 立刻移除遮罩，絕對不讓畫面卡在警告視窗
             try {{
@@ -1268,7 +1268,7 @@ elif st.session_state.stage == "quiz":
                     const target = buttons.find(b => ((b.innerText || b.textContent || '').trim()).includes('VIOLATION_TRIGGER'));
                     if (target) {{
                         target.disabled = false;
-                        target.click();
+                        target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); target.click();
                         return;
                     }}
                 }} catch (err) {{}}
@@ -1283,10 +1283,28 @@ elif st.session_state.stage == "quiz":
     parentWin._reportViolation = function() {{
         if (parentDoc.getElementById('fs-lock-overlay')) return;
         const now = Date.now();
+        // 僅防同一瞬間 blur / visibilitychange / fullscreenchange 連發（1200ms），避免擋住後續違規
         if (parentWin._lastViolationTime && (now < parentWin._lastViolationTime)) return;
-        parentWin._lastViolationTime = now + 2500;
-        parentWin._currentViolations = (parentWin._currentViolations || 0) + 1;
-        parentWin._showViolationLock(parentWin._currentViolations);
+        parentWin._lastViolationTime = now + 1200;
+
+        // 以伺服器同步的違規次數為基準遞增
+        const baseCount = Math.max(parentWin._currentViolations || 0, {st.session_state.violations});
+        const nextCount = baseCount + 1;
+        parentWin._currentViolations = nextCount;
+        parentWin._showViolationLock(nextCount);
+
+        // 若已達上限，同步觸發後端強制交卷
+        if (nextCount >= maxV) {{
+            setTimeout(() => {{
+                const buttons = Array.from(parentDoc.querySelectorAll('button'));
+                const target = buttons.find(b => ((b.innerText || b.textContent || '').trim()).includes('VIOLATION_TRIGGER'));
+                if (target) {{
+                    target.disabled = false;
+                    target.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true }}));
+                    target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); target.click();
+                }}
+            }}, 200);
+        }}
     }};
 
     if (parentWin._onVisChange) parentDoc.removeEventListener('visibilitychange', parentWin._onVisChange);
@@ -1298,11 +1316,25 @@ elif st.session_state.stage == "quiz":
     if (parentWin._onBeforeUnload) parentWin.removeEventListener('beforeunload', parentWin._onBeforeUnload);
 
     parentWin._onVisChange = () => {{ if (parentDoc.hidden) parentWin._reportViolation(); }};
-    parentWin._onBlur = () => {{ parentWin._reportViolation(); }};
+    parentWin._onBlur = () => {{
+        // 避免點擊警示視窗本身或瀏覽器焦點短暫抖動誤判
+        if (parentDoc.hasFocus && parentDoc.hasFocus()) return;
+        parentWin._reportViolation();
+    }};
     parentWin._onFsChange = () => {{
         updateHudFsBtn();
-        if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) parentWin._reportViolation();
+        if (!parentDoc.fullscreenElement && !parentDoc.webkitFullscreenElement) {{
+            // 僅在已進入過全螢幕後退出才計入違規
+            if (parentWin._wasFullscreen) {{
+                parentWin._reportViolation();
+            }}
+        }} else {{
+            parentWin._wasFullscreen = true;
+        }}
     }};
+    if (parentDoc.fullscreenElement || parentDoc.webkitFullscreenElement) {{
+        parentWin._wasFullscreen = true;
+    }}
     parentWin._onBeforeUnload = (e) => {{ e.preventDefault(); e.returnValue = ''; }};
 
     parentDoc.addEventListener('visibilitychange', parentWin._onVisChange);
