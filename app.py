@@ -12,7 +12,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v3.12 (2026-12-24)"
+APP_VERSION = "v3.13 (2026-12-24)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -223,7 +223,8 @@ def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 
     html = f"""
     <div style="
         background:#f0f4f8; border:1px solid #cbd5e1; border-radius:10px;
-        padding:12px 16px; display:flex; flex-direction:column; gap:8px;
+        padding:10px 14px; margin-bottom:4px; box-sizing:border-box;
+        display:flex; flex-direction:column; gap:8px;
         font-family:-apple-system,BlinkMacSystemFont,'Microsoft JhengHei',sans-serif;"
         oncontextmenu="return false;">
         <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
@@ -240,10 +241,10 @@ def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 
                 剩餘次數：--/{max_plays}
             </span>
         </div>
-        <div style="display:flex; align-items:center; gap:8px;">
+        <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px;">
             <span style="font-size:13px; color:#334155; font-weight:bold; white-space:nowrap;">🔊 音量調整</span>
-            <input id="vol-{player_id}" type="range" min="0" max="1" step="0.05" value="0.8" style="width:180px; cursor:pointer;">
-            <span id="volval-{player_id}" style="font-size:12px; color:#475569; font-weight:bold; width:36px;">80%</span>
+            <input id="vol-{player_id}" type="range" min="0" max="1" step="0.05" value="0.8" style="flex:1; min-width:120px; max-width:220px; cursor:pointer;">
+            <span id="volval-{player_id}" style="font-size:12px; color:#475569; font-weight:bold; width:38px; text-align:right;">80%</span>
         </div>
         {fallback_note}
     </div>
@@ -367,7 +368,7 @@ def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 
     }})();
     </script>
     """
-    components.html(html, height=122 if fallback_note else 106)
+    components.html(html, height=160 if fallback_note else 135, scrolling=True)
 
 # ================= Google Sheets 連線與快取 =================
 @st.cache_resource
