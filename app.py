@@ -12,7 +12,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v3.13 (2026-12-24)"
+APP_VERSION = "v3.14 (2026-12-29)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -22,7 +22,8 @@ st.set_page_config(
 )
 
 TZ = pytz.timezone('Asia/Taipei')
-SPREADSHEET_ID = "1dtHgGX83k91_9dB4VS_qa7BoqJyN2ajmzAdDu0uKBiA"
+DEFAULT_SPREADSHEET_ID = "1dtHgGX83k91_9dB4VS_qa7BoqJyN2ajmzAdDu0uKBiA"
+SPREADSHEET_ID = str(st.secrets.get("FRESHMAN_SPREADSHEET_ID", st.secrets.get("SPREADSHEET_ID", DEFAULT_SPREADSHEET_ID))).strip()
 MAX_VIOLATIONS = 3   # 允許切出畫面／跳轉／退出全螢幕最大次數
 MAX_AUDIO_PLAYS = 1  # 每個聽力大題最多可播放次數（1 = 只能播一次）
 
@@ -371,6 +372,12 @@ def render_locked_audio_player(audio_url: str, player_id: str, max_plays: int = 
     components.html(html, height=160 if fallback_note else 135, scrolling=True)
 
 # ================= Google Sheets 連線與快取 =================
+def get_first_value(row: dict, candidates: list, default=""):
+    """依候選欄位名稱依序取值，相容新舊題庫（例如單字測驗、聽力閱讀測驗）"""
+    for c in candidates:
+        if c in row and str(row[c]).strip() != "":
+            return str(row[c]).strip()
+    return default
 @st.cache_resource
 def get_gsheet_client():
     scopes = [
@@ -381,29 +388,58 @@ def get_gsheet_client():
     creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
     return gspread.authorize(creds)
 
-def get_spreadsheet():
+def get_spreadsheet(spreadsheet_id: str = ""):
+    target_id = str(spreadsheet_id or SPREADSHEET_ID).strip()
     client = get_gsheet_client()
-    return client.open_by_key(SPREADSHEET_ID)
+    return client.open_by_key(target_id)
 
 @st.cache_data(ttl=60)
-def list_bank_sheets():
-    sh = get_spreadsheet()
+def list_bank_sheets(spreadsheet_id: str = ""):
+    target_id = str(spreadsheet_id or SPREADSHEET_ID).strip()
+    sh = get_spreadsheet(target_id)
     titles = [ws.title for ws in sh.worksheets()]
     banks = [t for t in titles if "題庫" in t]
     return banks if banks else ["題庫"]
 
 @st.cache_data(ttl=60)
-def list_roster_sheets():
-    sh = get_spreadsheet()
+def list_roster_sheets(spreadsheet_id: str = ""):
+    target_id = str(spreadsheet_id or SPREADSHEET_ID).strip()
+    sh = get_spreadsheet(target_id)
     titles = [ws.title for ws in sh.worksheets()]
     rosters = [t for t in titles if "名單" in t]
     return rosters if rosters else ["名單_華文一甲"]
 
 @st.cache_data(ttl=60)
-def load_sheet_data(worksheet_name):
-    sh = get_spreadsheet()
+def load_sheet_data(worksheet_name, spreadsheet_id: str = ""):
+    target_id = str(spreadsheet_id or SPREADSHEET_ID).strip()
+    sh = get_spreadsheet(target_id)
     ws = sh.worksheet(worksheet_name)
     return ws.get_all_records()
+
+def normalize_scoring_mode(mode_val: str) -> str:
+    s = str(mode_val or "").strip().lower()
+    if s in ("custom_pts", "per_question", "custom", "自訂配分", "逐題配分", "配分欄"):
+        return "custom_pts"
+    return "100_avg"
+
+@st.cache_data(ttl=60)
+def load_bank_databases():
+    """讀取主資料庫「題庫清單」分頁，回傳 [(顯示名稱, 試算表ID, 計分模式), ...]。"""
+    items = []
+    try:
+        rows = load_sheet_data("題庫清單", SPREADSHEET_ID)
+        for r in rows:
+            name = str(r.get("顯示名稱", "")).strip()
+            sid = str(r.get("試算表ID", "")).strip()
+            raw_mode = get_first_value(r, ["計分模式", "配分模式", "ScoringMode"], "100_avg")
+            mode = normalize_scoring_mode(raw_mode)
+            if name and sid:
+                items.append((name, sid, mode))
+    except Exception:
+        pass
+    if not any(sid == SPREADSHEET_ID for _, sid, _ in items):
+        items.insert(0, ("主資料庫（預設）", SPREADSHEET_ID, "100_avg"))
+    return items
 
 @st.cache_data(ttl=30)
 def load_settings():
@@ -446,15 +482,58 @@ def append_row_with_retry(worksheet_name, row_values, max_retries=5):
             time.sleep(wait_time)
     return False
 
-# ================= 試卷組裝 =================
-def get_first_value(row: dict, candidates: list, default=""):
-    """依候選欄位名稱依序取值，相容新舊題庫（例如單字測驗、聽力閱讀測驗）"""
-    for c in candidates:
-        if c in row and str(row[c]).strip() != "":
-            return str(row[c]).strip()
-    return default
+def sync_score_to_grade_sheets(student_id: str, exam_title: str, score: float, max_retries: int = 3):
+    """將學生分數直接回填至主資料庫所有以「總成績」開頭的分頁（依 C 欄學號比對，自動補齊 F1 起的測驗欄）。
+    重考採「最新覆蓋」原則。回傳 (成功寫入分頁數, 錯誤訊息字串)。
+    """
+    sid_target = str(student_id or "").strip().upper()
+    title_target = str(exam_title or "").strip()
+    if not sid_target or not title_target:
+        return 0, ""
 
-def build_exam_sections(raw_rows):
+    updated_count = 0
+    errors = []
+    for attempt in range(max_retries):
+        try:
+            ss = get_spreadsheet(SPREADSHEET_ID)
+            grade_sheets = [ws for ws in ss.worksheets() if ws.title.startswith("總成績")]
+            for ws in grade_sheets:
+                vals = ws.get_all_values()
+                if len(vals) < 2:
+                    continue
+                target_row = None
+                for r_idx in range(1, len(vals)):
+                    row = vals[r_idx]
+                    if len(row) >= 3 and str(row[2]).strip().upper() == sid_target:
+                        target_row = r_idx + 1
+                        break
+                if not target_row:
+                    continue
+
+                header_row = vals[0] if vals else []
+                target_col = None
+                for c_idx in range(5, len(header_row)):  # F 欄起 (index 5)
+                    if str(header_row[c_idx]).strip() == title_target:
+                        target_col = c_idx + 1
+                        break
+                if not target_col:
+                    target_col = max(len(header_row) + 1, 6)
+                    ws.update_cell(1, target_col, title_target)
+
+                ws.update_cell(target_row, target_col, score)
+                updated_count += 1
+            return updated_count, ""
+        except Exception as e:
+            if attempt == max_retries - 1:
+                errors.append(str(e))
+                return updated_count, "; ".join(errors)
+            time.sleep((2 ** attempt) + random.uniform(0.3, 1.0))
+    return updated_count, ""
+
+# ================= 試卷組裝 =================
+
+def build_exam_sections(raw_rows, scoring_mode: str = "100_avg"):
+    mode = normalize_scoring_mode(scoring_mode)
     def sort_key(row):
         sec_raw = get_first_value(row, ["大題編號", "大題", "Section", "Part"], "1")
         q_raw = get_first_value(row, ["題號", "編號", "No", "Q"], "0")
@@ -559,16 +638,16 @@ def build_exam_sections(raw_rows):
         global_idx += 1
 
     sections_list = [sections_map[k] for k in sections_order]
-    # 若題庫本身沒有「配分」欄位（所有題目都套用預設 1 分），自動改以 100 分平均配分
-    has_explicit_pts = any(
-        get_first_value(r, ["配分", "分數", "Points"], "") != ""
-        for r in sorted_rows
-    )
-    if not has_explicit_pts and global_idx > 0:
-        avg_pts = round(100.0 / global_idx, 1)
-        for sec in sections_list:
-            for q in sec["questions"]:
-                q["points"] = avg_pts
+    if mode == "100_avg" and global_idx > 0:
+        base_pts = round(100.0 / global_idx, 2)
+        allocated = 0.0
+        flat_qs = [q for sec in sections_list for q in sec["questions"]]
+        for i, q in enumerate(flat_qs):
+            if i < len(flat_qs) - 1:
+                q["points"] = base_pts
+                allocated += base_pts
+            else:
+                q["points"] = round(100.0 - allocated, 2)
     return sections_list
 
 # ================= Session State 初始化 =================
@@ -584,6 +663,7 @@ defaults = {
     "start_time": None,
     "duration_min": 60,
     "violations": 0,
+    "scoring_mode": "100_avg",
     "submit_reason": "",
     "score": 0,
     "max_score": 0,
@@ -633,7 +713,10 @@ def grade_and_submit(reason="正常交卷"):
                 "對錯": "⭕" if is_right else "❌"
             })
 
-    if max_pts > 0:
+    mode = normalize_scoring_mode(st.session_state.get("scoring_mode", "100_avg"))
+    if mode == "custom_pts":
+        final_score = round(earned_pts, 1)
+    elif max_pts > 0:
         final_score = round(earned_pts, 1) if abs(max_pts - 100) < 0.01 else round((earned_pts / max_pts) * 100, 1)
     else:
         final_score = 0
@@ -654,6 +737,14 @@ def grade_and_submit(reason="正常交卷"):
         append_row_with_retry("成績紀錄", row_data)
     except Exception as e:
         st.error(f"成績寫入雲端時發生暫時性錯誤，請截圖本頁並告知老師：{e}")
+
+    _, sync_err = sync_score_to_grade_sheets(
+        st.session_state.student_id,
+        st.session_state.exam_title,
+        final_score,
+    )
+    if sync_err:
+        st.warning(f"總成績分頁同步提醒（原始紀錄已存於成績紀錄）：{sync_err}")
 
     st.session_state.score = final_score
     st.session_state.max_score = max_pts
@@ -729,7 +820,10 @@ def render_student_post_submit_panel():
     st.success(f"🎉 已完成交卷！（狀態：{st.session_state.submit_reason}）")
     col1, col2 = st.columns(2)
     with col1:
-        st.metric("測驗得分", f"{st.session_state.score:g} 分")
+        if normalize_scoring_mode(st.session_state.get("scoring_mode", "100_avg")) == "custom_pts" and st.session_state.max_score > 0:
+            st.metric("測驗得分", f"{st.session_state.score:g} / {st.session_state.max_score:g} 分")
+        else:
+            st.metric("測驗得分", f"{st.session_state.score:g} 分")
     with col2:
         st.metric("答對題數", f"{st.session_state.correct_count} / {st.session_state.total_q}")
 
@@ -787,11 +881,38 @@ with st.sidebar:
         st.success("已登入教師模式")
         cur_set = load_settings()
 
-        roster_list = list_roster_sheets()
+        roster_list = list_roster_sheets(SPREADSHEET_ID)
         cur_roster = cur_set.get("目前名單分頁", roster_list[0])
         roster_idx = roster_list.index(cur_roster) if cur_roster in roster_list else 0
 
-        bank_list = list_bank_sheets()
+        db_items = load_bank_databases()
+        db_ids = [sid for _, sid, _ in db_items]
+        db_name_map = {sid: name for name, sid, _ in db_items}
+        db_mode_map = {sid: mode for _, sid, mode in db_items}
+
+        cur_db_id = cur_set.get("目前題庫資料庫ID", "").strip() or SPREADSHEET_ID
+        if cur_db_id not in db_ids:
+            db_items.append((f"自訂分庫 ({cur_db_id[:8]}...)", cur_db_id, "100_avg"))
+            db_ids.append(cur_db_id)
+            db_name_map[cur_db_id] = f"自訂分庫 ({cur_db_id[:8]}...)"
+            db_mode_map[cur_db_id] = "100_avg"
+
+        sel_db_id = st.selectbox(
+            "題庫資料庫（分庫切換）",
+            db_ids,
+            index=db_ids.index(cur_db_id) if cur_db_id in db_ids else 0,
+            format_func=lambda sid: db_name_map.get(sid, sid),
+            key="teacher_sel_db_id",
+        )
+        sel_db_mode = db_mode_map.get(sel_db_id, "100_avg")
+        st.caption(f"計分模式：{'自訂配分 (custom_pts)' if sel_db_mode == 'custom_pts' else '100 分平均 (100_avg)'}")
+
+        try:
+            bank_list = list_bank_sheets(sel_db_id)
+        except Exception as e_bank:
+            bank_list = ["題庫"]
+            st.warning(f"無法讀取所選分庫，請確認已共用給 Service Account：{e_bank}")
+
         cur_bank = cur_set.get("目前題庫分頁", bank_list[0])
         bank_idx = bank_list.index(cur_bank) if cur_bank in bank_list else 0
 
@@ -808,6 +929,8 @@ with st.sidebar:
         if save_btn:
             try:
                 update_setting_in_sheet({
+                    "目前題庫資料庫ID": sel_db_id,
+                    "計分模式": sel_db_mode,
                     "目前名單分頁": sel_roster,
                     "目前題庫分頁": sel_bank,
                     "測驗名稱": sel_title.strip() or sel_bank,
@@ -818,6 +941,7 @@ with st.sidebar:
                 })
                 st.cache_data.clear()
                 st.success("✅ 設定已更新！學生端重新整理即可套用。")
+                st.rerun()
             except Exception as e:
                 st.error(f"儲存失敗：{e}")
 
@@ -858,8 +982,14 @@ if st.session_state.stage == "login":
     settings = load_settings()
     exam_open = settings.get("開放測驗", "TRUE").upper() in ("TRUE", "YES", "1", "是")
     exam_title = settings.get("測驗名稱", "大一英文線上測驗")
-    roster_sheet = settings.get("目前名單分頁", list_roster_sheets()[0])
-    bank_sheet = settings.get("目前題庫分頁", list_bank_sheets()[0])
+    bank_db_id = settings.get("目前題庫資料庫ID", "").strip() or SPREADSHEET_ID
+    db_mode_lookup = {sid: mode for _, sid, mode in load_bank_databases()}
+    scoring_mode = db_mode_lookup.get(bank_db_id) or normalize_scoring_mode(settings.get("計分模式", "100_avg"))
+    roster_sheet = settings.get("目前名單分頁", list_roster_sheets(SPREADSHEET_ID)[0])
+    try:
+        bank_sheet = settings.get("目前題庫分頁", list_bank_sheets(bank_db_id)[0])
+    except Exception:
+        bank_sheet = settings.get("目前題庫分頁", "題庫")
     duration_min = int(settings.get("測驗時間_分鐘", "60"))
 
     st.title(f"📝 {exam_title}")
@@ -882,7 +1012,7 @@ if st.session_state.stage == "login":
                 st.error("請輸入學號！")
             else:
                 try:
-                    roster = load_sheet_data(roster_sheet)
+                    roster = load_sheet_data(roster_sheet, SPREADSHEET_ID)
                 except Exception as e:
                     st.error(f"讀取名單「{roster_sheet}」失敗，請通知老師檢查試算表分頁名稱。({e})")
                     st.stop()
@@ -925,7 +1055,7 @@ if st.session_state.stage == "login":
 
         if st.button("START_EXAM_TRIGGER", key="hidden_start_btn"):
             try:
-                raw_rows = load_sheet_data(bank_sheet)
+                raw_rows = load_sheet_data(bank_sheet, bank_db_id)
             except Exception as e:
                 st.error(f"讀取題庫「{bank_sheet}」失敗，請通知老師檢查試算表分頁名稱。({e})")
                 st.stop()
@@ -933,11 +1063,12 @@ if st.session_state.stage == "login":
             if not raw_rows:
                 st.error(f"題庫「{bank_sheet}」內沒有題目，請通知老師。")
             else:
-                sections = build_exam_sections(raw_rows)
+                sections = build_exam_sections(raw_rows, scoring_mode=scoring_mode)
                 st.session_state.student_id = ps["id"]
                 st.session_state.student_name = ps["name"]
                 st.session_state.class_name = ps["class_name"]
                 st.session_state.exam_title = exam_title
+                st.session_state.scoring_mode = scoring_mode
                 st.session_state.exam_sections = sections
                 st.session_state.user_answers = {}
                 st.session_state.start_time = datetime.now(TZ)
