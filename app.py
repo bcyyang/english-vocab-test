@@ -12,7 +12,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v3.14 (2026-12-29)"
+APP_VERSION = "v3.15 (2026-12-31)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -1576,6 +1576,23 @@ elif st.session_state.stage == "quiz":
     else:
         st.caption(f"✅ 作答進度：{answered_count} / {total_questions} 題（已全部作答完畢）")
 
+    # 僅針對選擇題（q_type == "mc"）檢查未作答題號
+    missing_mc = [
+        str(q["q_num"])
+        for sec in st.session_state.exam_sections
+        for q in sec["questions"]
+        if q.get("q_type") == "mc" and str(st.session_state.user_answers.get(q["q_idx"], "")).strip() == ""
+    ]
+
+    if missing_mc:
+        st.warning(f"⚠️ 尚有 **{len(missing_mc)}** 題選擇題未作答：第 **{', '.join(missing_mc)}** 題")
+        confirm_missing = st.checkbox(
+            "☑️ 我已知悉仍有未作答的選擇題，仍要直接交卷",
+            key="confirm_missing_mc_chk"
+        )
+    else:
+        confirm_missing = True
+
     confirm_submit = st.checkbox(
         "☑️ 我已檢查所有答案，確認要送出試卷（交卷後無法修改）",
         key="confirm_submit_chk"
@@ -1584,7 +1601,7 @@ elif st.session_state.stage == "quiz":
         "✅ 確認交卷（送出後無法修改）",
         type="primary",
         use_container_width=True,
-        disabled=not confirm_submit
+        disabled=not (confirm_submit and confirm_missing)
     ):
         grade_and_submit(reason="正常交卷")
         st.rerun()
