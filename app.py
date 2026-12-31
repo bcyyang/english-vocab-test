@@ -12,7 +12,7 @@ from datetime import datetime
 import pytz
 
 # ================= 基本設定與版本號 =================
-APP_VERSION = "v3.15 (2026-12-31)"
+APP_VERSION = "v3.15-BLUR-TEST (2026-12-31)"
 
 st.set_page_config(
     page_title="大一英文線上測驗系統",
@@ -24,7 +24,7 @@ st.set_page_config(
 TZ = pytz.timezone('Asia/Taipei')
 DEFAULT_SPREADSHEET_ID = "1dtHgGX83k91_9dB4VS_qa7BoqJyN2ajmzAdDu0uKBiA"
 SPREADSHEET_ID = str(st.secrets.get("FRESHMAN_SPREADSHEET_ID", st.secrets.get("SPREADSHEET_ID", DEFAULT_SPREADSHEET_ID))).strip()
-MAX_VIOLATIONS = 3   # 允許切出畫面／跳轉／退出全螢幕最大次數
+MAX_VIOLATIONS = 99  # 壓力測試用：只看 HUD 違規數，不輕易強制交卷
 MAX_AUDIO_PLAYS = 1  # 每個聽力大題最多可播放次數（1 = 只能播一次）
 
 st.markdown("""
@@ -1454,7 +1454,7 @@ elif st.session_state.stage == "quiz":
         const now = Date.now();
         // 僅防同一瞬間 blur / visibilitychange / fullscreenchange 連發（1200ms），避免擋住後續違規
         if (parentWin._lastViolationTime && (now < parentWin._lastViolationTime)) return;
-        parentWin._lastViolationTime = now + 1200;
+        parentWin._lastViolationTime = now + 300;
 
         // 以伺服器同步的違規次數為基準遞增
         const baseCount = Math.max(parentWin._currentViolations || 0, {st.session_state.violations});
@@ -1494,8 +1494,7 @@ elif st.session_state.stage == "quiz":
 
     parentWin._onVisChange = () => {{ if (parentDoc.hidden) parentWin._reportViolation(); }};
     parentWin._onBlur = () => {{
-        // 避免點擊警示視窗本身或瀏覽器焦點短暫抖動誤判
-        if (parentDoc.hasFocus && parentDoc.hasFocus()) return;
+        // 壓力測試（敏感版）：移除 hasFocus 擋板，觀察任何 blur 失焦是否跳違規
         parentWin._reportViolation();
     }};
     parentWin._onFsChange = () => {{
